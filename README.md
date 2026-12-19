@@ -2,145 +2,115 @@
 
 **Preserve GitHub releases before they disappear.**
 
-A PowerShell tool to create local backups of GitHub repositories, preserving their release history, downloadable assets, source archives, metadata, and Git history.
+A PowerShell utility to back up GitHub releases, downloadable assets, source archives, release metadata, and Git history.
 
 ## Features
 
-- **Automatic Release Discovery:** Retrieves all published releases through the GitHub API.
-- **Release Assets:** Downloads all files attached to each release.
-- **Source Archives:** Downloads ZIP and TAR.GZ source archives for every release.
-- **Metadata Preservation:** Saves complete release information, including tags, descriptions, publication dates, and asset details.
-- **Git Mirror:** Creates or updates a mirrored Git repository containing branches, tags, and commit history.
-- **SHA256 Verification:** Generates a SHA256 manifest for downloaded files.
-- **Incremental Backups:** Skips existing files when their sizes match the remote assets.
-- **Organized Structure:** Stores each release in its own chronological folder.
-- **Universal:** Works with any public GitHub repository.
+- Discovers all releases through the GitHub REST API, including paginated results.
+- Downloads release assets and GitHub-generated source ZIP/TAR.GZ archives.
+- Stores release metadata as JSON.
+- Creates or updates a Git mirror (optional; requires Git).
+- Retries transient API and download failures with exponential backoff.
+- Downloads to temporary `.partial` files and promotes them only after validation.
+- Preserves completed, verified files when a backup is run again.
+- Compares release assets against GitHub's SHA256 digest when GitHub provides one.
+- Generates a SHA256 manifest and a JSON execution report.
+- Provides a local verification mode to detect missing or modified backup files.
 
 ## Requirements
 
-- Windows 10 / Windows 11
-- Windows PowerShell 5.1 or PowerShell 7+
-- Git for Windows (optional, required for Git Mirror)
-- Internet connection
+- Windows 10 or Windows 11.
+- Windows PowerShell 5.1 or PowerShell 7+.
+- Internet connection.
+- Git for Windows (optional; required for Git Mirror).
 
-No GitHub account or API token is required for public repositories.
-
-## Installation
-
-Clone this repository:
-
-```powershell
-git clone https://github.com/YOUR_USERNAME/GitHub-Release-Backup.git
-```
-
-Or download the repository as a ZIP archive.
+Public repositories can be backed up without a GitHub account or token. GitHub API rate limits still apply.
 
 ## Usage
 
-### Backup using a GitHub URL
+### Back up a repository using its URL
 
 ```powershell
-.\Backup-GitHub.ps1 -Repository "https://github.com/skuza-oss/vodka"
+.\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World"
 ```
 
-### Backup using owner and repository name
+### Back up using owner and repository name
 
 ```powershell
-.\Backup-GitHub.ps1 -Owner "skuza-oss" -Repo "vodka"
+.\Backup-GitHub.ps1 -Owner "octocat" -Repo "Hello-World"
 ```
 
-### Specify a custom destination
+### Choose a destination
 
 ```powershell
-.\Backup-GitHub.ps1 -Repository "https://github.com/skuza-oss/vodka" -Destination "D:\Backups"
+.\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -Destination "E:\GitHub-Backups"
 ```
 
-### Skip Git Mirror
+### Skip the Git mirror
 
 ```powershell
-.\Backup-GitHub.ps1 -Repository "https://github.com/skuza-oss/vodka" -SkipGitMirror
+.\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -SkipGitMirror
 ```
 
-## Backup Structure
+### Configure retry behavior
 
-Each repository gets its own directory containing the release archives, metadata, and integrity manifest.
+```powershell
+.\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -RetryCount 7 -RetryDelaySeconds 5
+```
+
+The retry delay grows exponentially and honors GitHub's `Retry-After` / rate-limit reset headers when available.
+
+### Verify an existing backup
+
+```powershell
+.\Backup-GitHub.ps1 -Owner "octocat" -Repo "Hello-World" -Destination "D:\GitHub-Backups" -VerifyOnly
+```
+
+`-VerifyOnly` checks the files against `SHA256-MANIFEST.csv` without downloading anything or contacting GitHub. Exit code `0` means all listed files passed; exit code `2` means the manifest is missing or one or more files failed verification.
+
+## Backup layout
 
 ```text
 GitHub-Backups/
-└── vodka/
+└── Hello-World/
     ├── releases/
-    │   ├── 2026-12-06_v0.1.0/
-    │   │   ├── assets/
-    │   │   │   └── application.zip
-    │   │   ├── source-code.zip
-    │   │   ├── source-code.tar.gz
-    │   │   └── release-info.json
-    │   │
-    │   ├── 2026-12-11_v0.5.5/
-    │   │   ├── assets/
-    │   │   ├── source-code.zip
-    │   │   ├── source-code.tar.gz
-    │   │   └── release-info.json
-    │   │
-    │   └── ...
-    │
+    │   └── 2026-01-01_v1.0.0/
+    │       ├── assets/
+    │       ├── source-code.zip
+    │       ├── source-code.tar.gz
+    │       └── release-info.json
+    ├── logs/
+    │   └── backup_YYYYMMDD_HHMMSS.log
+    ├── metadata/
+    │   └── backup-report.json
     ├── releases-index.json
-    ├── SHA256-MANIFEST.csv
-    │
-    └── ../vodka-git-mirror.git/
+    └── SHA256-MANIFEST.csv
 ```
 
-## SHA256 Integrity Manifest
+The Git mirror is stored alongside the repository backup as `Hello-World-git-mirror.git`.
 
-Every downloaded file is processed using SHA256.
+## Integrity and recovery notes
 
-The generated `SHA256-MANIFEST.csv` contains:
-
-| Field | Description |
-|---|---|
-| File | Relative file path |
-| Size | File size in bytes |
-| SHA256 | SHA256 checksum |
-
-You can use this manifest to independently verify the integrity of your backup.
-
-## Git Mirror
-
-When Git is installed, the script also creates a mirrored repository.
-
-Git Mirror preserves:
-
-- Git branches
-- Tags
-- Commit history
-- Remote references
-
-Existing mirrors are updated on subsequent executions.
-
-## Important Notes
-
-- Designed primarily for public GitHub repositories.
-- GitHub API rate limits apply.
-- Source archives are generated by GitHub from the corresponding release tag.
-- SHA256 checksums are generated locally and are not official publisher signatures.
-- Existing files are skipped based on their size; this does not guarantee that their contents match the current remote files.
-- Deleted releases are not automatically removed from existing backups.
+- GitHub's REST API may provide a `sha256:` digest for release assets. When present, the script compares the downloaded file with that digest before accepting it.
+- GitHub does not provide the same remote digest for generated source ZIP/TAR.GZ archives. Their local SHA256 is recorded in the manifest and used to validate subsequent local copies.
+- The manifest distinguishes GitHub-verified asset hashes from local-only hashes.
+- Downloads are written to `.partial` files. A failed or interrupted transfer is not promoted to the final filename. Run the script again to retry failed items; already completed and verified files are retained.
+- Recovery is file-level, not byte-range resume: an interrupted `.partial` download is restarted on the next run.
+- `-VerifyOnly` verifies the local backup against its saved manifest. It does not prove that a source archive still matches a remote tag that may have moved.
+- SHA256 detects accidental changes or corruption; it is not a publisher signature and does not prove that software is trustworthy.
 
 ## Roadmap
 
+- [x] Download retry and recovery for completed files.
+- [x] Compare release assets with GitHub-provided SHA256 digests when available.
+- [x] Local backup verification mode.
+- [x] Detailed execution logs and JSON reports.
 - [ ] Private repository support using GitHub Personal Access Tokens.
-- [ ] Download retry and recovery mechanism.
-- [ ] Remote asset checksum comparison.
-- [ ] Backup verification mode.
-- [ ] Detailed execution logs.
-- [ ] Support for GitHub organizations and bulk backups.
+- [ ] Git bundle generation and verification.
+- [ ] Git LFS and Wiki backup.
+- [ ] Bulk backup of multiple repositories.
 - [ ] Optional GitHub Actions integration.
 
 ## License
 
 MIT License.
-
----
-
-**GitHub Release Backup**  
-*Keep your software history safe.*

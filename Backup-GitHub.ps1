@@ -1,272 +1,490 @@
-
+[CmdletBinding()]
 param(
     [string]$Repository,
     [string]$Owner,
     [string]$Repo,
     [string]$Destination = "D:\GitHub-Backups",
-    [switch]$SkipGitMirror
+    [switch]$SkipGitMirror,
+    [switch]$VerifyOnly,
+    [ValidateRange(1, 10)][int]$RetryCount = 5,
+    [ValidateRange(1, 60)][int]$RetryDelaySeconds = 3
 )
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = 'Stop'
+$script:StartedAt = Get-Date
+$script:Failures = New-Object System.Collections.Generic.List[object]
+$script:Results = New-Object System.Collections.Generic.List[object]
 
-# ============================================================
-# 1. IDENTIFICAR REPOSITORIO
-# ============================================================
+function Write-Log {
+    param(
+        [Parameter(Mandatory=$true)][string]$Message,
+        [ValidateSet('INFO','WARN','ERROR','SUCCESS','DEBUG')][string]$Level = 'INFO'
+    )
 
+    $line = "{0} [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
+
+    switch ($Level) {
+        'ERROR'   { Write-Host $line -ForegroundColor Red }
+        'WARN'    { Write-Host $line -ForegroundColor Yellow }
+        'SUCCESS' { Write-Host $line -ForegroundColor Green }
+        'DEBUG'   { Write-Host $line -ForegroundColor DarkGray }
+        default   { Write-Host $line }
+    }
+}
+
+function Get-HttpStatusCode {
+    param([System.Exception]$Exception)
+    try {
+        if ($Exception.Response -and $Exception.Response.StatusCode) {
+            return [int]$Exception.Response.StatusCode
+        }
+    } catch {}
+    return $null
+}
+
+function Get-RetryAfterSeconds {
+    param([System.Exception]$Exception)
+    try {
+        $value = $Exception.Response.Headers['Retry-After']
+        if ($value) {
+            $seconds = 0
+            if ([int]::TryParse([string]$value, [ref]$seconds)) {
+                return [Math]::Max(1, [Math]::Min(300, $seconds))
+            }
+            $retryDate = [DateTimeOffset]::MinValue
+            if ([DateTimeOffset]::TryParse([string]$value, [ref]$retryDate)) {
+                return [Math]::Max(1, [Math]::Min(300, [int][Math]::Ceiling(($retryDate.LocalDateTime - (Get-Date)).TotalSeconds)))
+            }
+        }
+        $reset = $Exception.Response.Headers['X-RateLimit-Reset']
+        if ($reset) {
+            $resetEpoch = 0
+            if ([long]::TryParse([string]$reset, [ref]$resetEpoch)) {
+                $resetAt = [DateTimeOffset]::FromUnixTimeSeconds($resetEpoch).LocalDateTime
+                return [Math]::Max(1, [Math]::Min(300, [int][Math]::Ceiling(($resetAt - (Get-Date)).TotalSeconds)))
+            }
+        }
+    } catch {}
+    return $null
+}
+
+function Invoke-WithRetry {
+    param(
+        [Parameter(Mandatory=$true)][scriptblock]$Action,
+        [Parameter(Mandatory=$true)][string]$Operation
+    )
+
+    for ($attempt = 1; $attempt -le $script:RetryCount; $attempt++) {
+        try {
+            return (& $Action)
+        }
+        catch {
+            $status = Get-HttpStatusCode -Exception $_.Exception
+            $isRateLimit = $false
+            if ($status -eq 403) {
+                $isRateLimit = ($_.Exception.Message -match 'rate limit')
+                try { if ($_.Exception.Response.Headers['X-RateLimit-Remaining'] -eq '0' -or $_.Exception.Response.Headers['Retry-After']) { $isRateLimit = $true } } catch {}
+            }
+            $nonRetryable = ($status -in @(400, 401, 404, 422)) -or ($status -eq 403 -and -not $isRateLimit)
+            if ($nonRetryable -or $attempt -ge $script:RetryCount) {
+                throw
+            }
+
+            $wait = Get-RetryAfterSeconds -Exception $_.Exception
+            if (-not $wait) {
+                $wait = [Math]::Min(60, $script:RetryDelaySeconds * [Math]::Pow(2, ($attempt - 1)))
+                $wait += (Get-Random -Minimum 0 -Maximum 3)
+            }
+
+            Write-Log -Level WARN -Message ("{0}: intento {1}/{2} falló{3}. Reintentando en {4}s. {5}" -f $Operation, $attempt, $script:RetryCount, $(if ($status) { " (HTTP $status)" } else { '' }), $wait, $_.Exception.Message)
+            Start-Sleep -Seconds ([int]$wait)
+        }
+    }
+}
+
+function Get-Sha256 {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Add-Result {
+    param(
+        [string]$File,
+        [string]$Status,
+        [string]$LocalSHA256,
+        [string]$RemoteSHA256,
+        [string]$Message
+    )
+    $script:Results.Add([PSCustomObject]@{
+        Timestamp    = (Get-Date).ToString('o')
+        File         = $File
+        Status       = $Status
+        Size         = if (Test-Path -LiteralPath $File) { (Get-Item -LiteralPath $File).Length } else { 0 }
+        SHA256       = $LocalSHA256
+        RemoteSHA256 = $RemoteSHA256
+        Message      = $Message
+    })
+}
+
+function Test-ExistingFile {
+    param(
+        [string]$Path,
+        [object]$ExpectedSize,
+        [string]$ExpectedDigest,
+        [string]$PreviousDigest
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+
+    $item = Get-Item -LiteralPath $Path
+    if (($null -ne $ExpectedSize) -and $item.Length -ne [long]$ExpectedSize) { return $false }
+
+    $local = Get-Sha256 -Path $Path
+    if ($ExpectedDigest) {
+        return ($local -eq $ExpectedDigest.ToLowerInvariant())
+    }
+
+    # For endpoints without a remote digest (source archives), trust an existing
+    # file only when it matches the checksum recorded by the previous manifest.
+    if ($PreviousDigest) {
+        return ($local -eq $PreviousDigest.ToLowerInvariant())
+    }
+
+    return $false
+}
+
+function Invoke-VerifiedDownload {
+    param(
+        [Parameter(Mandatory=$true)][string]$Url,
+        [Parameter(Mandatory=$true)][string]$Path,
+        [string]$Operation,
+        [object]$ExpectedSize,
+        [string]$ExpectedDigest,
+        [string]$PreviousDigest
+    )
+
+    if (Test-ExistingFile -Path $Path -ExpectedSize $ExpectedSize -ExpectedDigest $ExpectedDigest -PreviousDigest $PreviousDigest) {
+        $hash = Get-Sha256 -Path $Path
+        Write-Log -Level SUCCESS -Message "Verificado, se conserva: $Path"
+        Add-Result -File $Path -Status 'SKIPPED_VERIFIED' -LocalSHA256 $hash -RemoteSHA256 $ExpectedDigest -Message 'Archivo existente verificado.'
+        return
+    }
+
+    $parent = Split-Path -Parent $Path
+    New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    $partial = "$Path.partial"
+
+    if (Test-Path -LiteralPath $partial) {
+        Remove-Item -LiteralPath $partial -Force
+    }
+
+    try {
+        Invoke-WithRetry -Operation $Operation -Action {
+            if (Test-Path -LiteralPath $partial) {
+                Remove-Item -LiteralPath $partial -Force
+            }
+
+            Invoke-WebRequest -Uri $Url -Headers $script:Headers -OutFile $partial -UseBasicParsing
+
+            if (-not (Test-Path -LiteralPath $partial -PathType Leaf)) {
+                throw "La descarga no generó el archivo esperado."
+            }
+
+            $downloaded = Get-Item -LiteralPath $partial
+            if ($downloaded.Length -le 0) {
+                throw "La descarga generó un archivo vacío."
+            }
+            if (($null -ne $ExpectedSize) -and $downloaded.Length -ne [long]$ExpectedSize) {
+                throw "Tamaño incorrecto: esperado $([long]$ExpectedSize), recibido $($downloaded.Length)."
+            }
+
+            if ($ExpectedDigest) {
+                $actual = Get-Sha256 -Path $partial
+                if ($actual -ne $ExpectedDigest.ToLowerInvariant()) {
+                    throw "SHA256 remoto no coincide. Esperado: $ExpectedDigest; recibido: $actual"
+                }
+            }
+        } | Out-Null
+
+        # Replace the destination only after the temporary download is complete
+        # and has passed size/digest validation.
+        Move-Item -LiteralPath $partial -Destination $Path -Force | Out-Null
+
+        $hash = Get-Sha256 -Path $Path
+        $status = if ($ExpectedDigest) { 'DOWNLOADED_VERIFIED' } else { 'DOWNLOADED_HASHED' }
+        $message = if ($ExpectedDigest) { 'Descarga validada contra SHA256 de GitHub.' } else { 'Descarga completada; GitHub no publicó digest para este archivo.' }
+        Write-Log -Level SUCCESS -Message "Descargado: $Path"
+        Add-Result -File $Path -Status $status -LocalSHA256 $hash -RemoteSHA256 $ExpectedDigest -Message $message
+    }
+    catch {
+        if (Test-Path -LiteralPath $partial) {
+            Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+        }
+        $script:Failures.Add([PSCustomObject]@{ Operation = $Operation; File = $Path; Error = $_.Exception.Message })
+        Write-Log -Level ERROR -Message ("Falló {0}: {1}" -f $Operation, $_.Exception.Message)
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 1. IDENTIFICAR REPOSITORIO Y PREPARAR CARPETAS
+# -----------------------------------------------------------------------------
 if ($Repository) {
     if ($Repository -match '^https?://(?:www\.)?github\.com/([^/]+)/([^/?#]+)') {
         $Owner = $Matches[1]
         $Repo = $Matches[2] -replace '\.git$', ''
     }
     else {
-        throw "URL de GitHub no valida: $Repository"
+        throw "URL de GitHub no válida: $Repository"
     }
 }
 
-if (!$Owner -or !$Repo) {
-    throw "Indica -Repository o ambos parametros -Owner y -Repo."
+if (-not $Owner -or -not $Repo) {
+    throw 'Indicá -Repository o ambos parámetros -Owner y -Repo.'
 }
-
-if ($Owner -notmatch '^[a-zA-Z0-9-]+$' -or
-    $Repo -notmatch '^[a-zA-Z0-9._-]+$') {
-    throw "Nombre de usuario o repositorio no valido."
+if ($Owner -notmatch '^[a-zA-Z0-9-]+$' -or $Repo -notmatch '^[a-zA-Z0-9._-]+$') {
+    throw 'Nombre de usuario o repositorio no válido.'
 }
 
 $BaseDir = Join-Path $Destination $Repo
-$ReleaseDir = Join-Path $BaseDir "releases"
+$ReleaseDir = Join-Path $BaseDir 'releases'
+$LogDir = Join-Path $BaseDir 'logs'
+$MetadataDir = Join-Path $BaseDir 'metadata'
 $MirrorDir = Join-Path $Destination "$Repo-git-mirror.git"
-
-New-Item -ItemType Directory -Force -Path $ReleaseDir |
-    Out-Null
-
-$Headers = @{
-    "User-Agent" = "GitHub-Universal-Backup"
-    "Accept" = "application/vnd.github+json"
+$ManifestPath = Join-Path $BaseDir 'SHA256-MANIFEST.csv'
+$script:LogFile = Join-Path $LogDir ("backup_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+$script:RetryCount = $RetryCount
+$script:RetryDelaySeconds = $RetryDelaySeconds
+$script:Headers = @{
+    'User-Agent' = 'GitHub-Release-Backup'
+    'Accept' = 'application/vnd.github+json'
 }
-
 $Api = "https://api.github.com/repos/$Owner/$Repo"
 
-# ============================================================
-# 2. CONSULTAR TODOS LOS RELEASES
-# ============================================================
+New-Item -ItemType Directory -Force -Path $ReleaseDir, $LogDir, $MetadataDir | Out-Null
 
-Write-Host "`n========================================" -ForegroundColor Cyan
-Write-Host " GITHUB BACKUP"
-Write-Host " Repositorio: $Owner/$Repo"
-Write-Host " Destino: $BaseDir"
-Write-Host "========================================`n" -ForegroundColor Cyan
+Write-Log -Message "Inicio. Repositorio: $Owner/$Repo"
+Write-Log -Message "Destino: $BaseDir"
 
-$AllReleases = @()
-$Page = 1
-
-do {
-    Write-Host "Consultando pagina $Page..."
-
-    $URL = "$Api/releases?per_page=100&page=$Page"
-
-    $Response = Invoke-RestMethod -Uri $URL -Headers $Headers
-
-    $AllReleases += $Response
-    $Page++
-
-} while ($Response.Count -gt 0)
-
-$AllReleases = @(
-    $AllReleases | Sort-Object {
-        if ($_.published_at) {
-            $_.published_at
-        } else {
-            $_.created_at
+# Read previous manifest to validate files when GitHub does not publish a digest.
+$PreviousManifest = @{}
+if (Test-Path -LiteralPath $ManifestPath) {
+    try {
+        Import-Csv -LiteralPath $ManifestPath | ForEach-Object {
+            if ($_.File -and $_.SHA256) { $PreviousManifest[$_.File] = $_ }
         }
     }
-)
+    catch { Write-Log -Level WARN -Message "No se pudo leer el manifiesto anterior: $($_.Exception.Message)" }
+}
 
-Write-Host "`nReleases encontrados: $($AllReleases.Count)" `
-    -ForegroundColor Green
-
-# ============================================================
-# 3. DESCARGAR RELEASES
-# ============================================================
-
-$Index = 0
-
-foreach ($Release in $AllReleases) {
-
-    $Index++
-
-    $Tag = $Release.tag_name
-
-    $SafeTag = $Tag -replace '[\\/:*?"<>|]', '_'
-
-    $Date = if ($Release.published_at) {
-        ([datetime]$Release.published_at).ToString("yyyy-MM-dd")
-    } else {
-        ([datetime]$Release.created_at).ToString("yyyy-MM-dd")
+# -----------------------------------------------------------------------------
+# 2. MODO VERIFICACIÓN LOCAL
+# -----------------------------------------------------------------------------
+if ($VerifyOnly) {
+    if (-not (Test-Path -LiteralPath $ManifestPath)) {
+        Write-Log -Level ERROR -Message 'No existe SHA256-MANIFEST.csv. No hay backup que verificar.'
+        exit 2
     }
 
-    $FolderName = "${Date}_${SafeTag}"
-    $Folder = Join-Path $ReleaseDir $FolderName
-    $AssetsFolder = Join-Path $Folder "assets"
+    $manifest = Import-Csv -LiteralPath $ManifestPath
+    $checked = 0
+    $bad = 0
 
-    New-Item -ItemType Directory -Force -Path $AssetsFolder |
-        Out-Null
-
-    Write-Host "`n[$Index/$($AllReleases.Count)] $Tag" `
-        -ForegroundColor Yellow
-
-    # --------------------------------------------------------
-    # Assets originales
-    # --------------------------------------------------------
-
-    foreach ($Asset in $Release.assets) {
-
-        $SafeName = [IO.Path]::GetFileName($Asset.name)
-        $File = Join-Path $AssetsFolder $SafeName
-
-        if ((Test-Path $File) -and
-            (Get-Item $File).Length -eq $Asset.size) {
-
-            Write-Host "  [EXISTE] $SafeName"
+    foreach ($entry in $manifest) {
+        $path = Join-Path $BaseDir $entry.File
+        $checked++
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            $bad++
+            Write-Log -Level ERROR -Message "Falta archivo: $($entry.File)"
             continue
         }
 
-        if (Test-Path $File) {
-            Remove-Item $File -Force
+        $item = Get-Item -LiteralPath $path
+        $hash = Get-Sha256 -Path $path
+        if (($entry.Size -and [long]$entry.Size -ne $item.Length) -or ($entry.SHA256 -and $entry.SHA256.ToLowerInvariant() -ne $hash)) {
+            $bad++
+            Write-Log -Level ERROR -Message "Integridad incorrecta: $($entry.File)"
         }
-
-        Write-Host "  [ASSET] $SafeName"
-
-        Invoke-WebRequest `
-            -Uri $Asset.browser_download_url `
-            -Headers $Headers `
-            -OutFile $File
+        else {
+            Write-Log -Level SUCCESS -Message "OK: $($entry.File)"
+        }
     }
 
-    # --------------------------------------------------------
-    # Codigo fuente ZIP
-    # --------------------------------------------------------
-
-    $SourceZip = Join-Path $Folder "source-code.zip"
-
-    if (!(Test-Path $SourceZip)) {
-
-        Write-Host "  [SOURCE] ZIP"
-
-        Invoke-WebRequest `
-            -Uri $Release.zipball_url `
-            -Headers $Headers `
-            -OutFile $SourceZip
-    }
-
-    # --------------------------------------------------------
-    # Codigo fuente TAR.GZ
-    # --------------------------------------------------------
-
-    $SourceTar = Join-Path $Folder "source-code.tar.gz"
-
-    if (!(Test-Path $SourceTar)) {
-
-        Write-Host "  [SOURCE] TAR.GZ"
-
-        Invoke-WebRequest `
-            -Uri $Release.tarball_url `
-            -Headers $Headers `
-            -OutFile $SourceTar
-    }
-
-    # --------------------------------------------------------
-    # Metadatos
-    # --------------------------------------------------------
-
-    $Release |
-        ConvertTo-Json -Depth 40 |
-        Set-Content `
-            -Path (Join-Path $Folder "release-info.json") `
-            -Encoding UTF8
+    Write-Log -Message "Verificación terminada. Revisados: $checked; con errores: $bad."
+    if ($bad -gt 0) { exit 2 }
+    exit 0
 }
 
-# ============================================================
-# 4. INDICE GENERAL
-# ============================================================
-
-$AllReleases |
-    ConvertTo-Json -Depth 40 |
-    Set-Content `
-        -Path (Join-Path $BaseDir "releases-index.json") `
-        -Encoding UTF8
-
-# ============================================================
-# 5. GIT MIRROR
-# ============================================================
-
-if (!$SkipGitMirror) {
-
-    Write-Host "`nActualizando Git Mirror..." -ForegroundColor Cyan
-
-    if (!(Get-Command git -ErrorAction SilentlyContinue)) {
-        Write-Warning "Git no esta instalado. Se omite Git Mirror."
-    }
-    elseif (Test-Path $MirrorDir) {
-
-        git -C $MirrorDir remote update --prune
-
-        if ($LASTEXITCODE -ne 0) {
-            throw "Error actualizando Git Mirror."
+# -----------------------------------------------------------------------------
+# 3. CONSULTAR RELEASES CON RETRY
+# -----------------------------------------------------------------------------
+$AllReleases = @()
+$page = 1
+try {
+    do {
+        $url = "$Api/releases?per_page=100&page=$page"
+        Write-Log -Message "Consultando releases, página $page."
+        $response = Invoke-WithRetry -Operation "API releases página $page" -Action {
+            Invoke-RestMethod -Uri $url -Headers $script:Headers
         }
+        $AllReleases += @($response)
+        $page++
+    } while (@($response).Count -gt 0)
+}
+catch {
+    Write-Log -Level ERROR -Message "No se pudieron consultar los releases: $($_.Exception.Message)"
+    exit 1
+}
+
+$AllReleases = @($AllReleases | Sort-Object {
+    if ($_.published_at) { $_.published_at } else { $_.created_at }
+})
+Write-Log -Level SUCCESS -Message "Releases encontrados: $($AllReleases.Count)"
+
+# Save fresh release index atomically.
+$indexPath = Join-Path $BaseDir 'releases-index.json'
+$indexTemp = "$indexPath.partial"
+$AllReleases | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $indexTemp -Encoding UTF8
+Move-Item -LiteralPath $indexTemp -Destination $indexPath -Force | Out-Null
+
+# -----------------------------------------------------------------------------
+# 4. DESCARGAR ASSETS Y ARCHIVOS FUENTE
+# -----------------------------------------------------------------------------
+$index = 0
+foreach ($release in $AllReleases) {
+    $index++
+    $tag = $release.tag_name
+    $safeTag = $tag -replace '[\\/:*?"<>|]', '_'
+    $dateValue = if ($release.published_at) { $release.published_at } else { $release.created_at }
+    $date = ([datetime]$dateValue).ToString('yyyy-MM-dd')
+    $folder = Join-Path $ReleaseDir ("{0}_{1}" -f $date, $safeTag)
+    $assetsFolder = Join-Path $folder 'assets'
+    New-Item -ItemType Directory -Force -Path $assetsFolder | Out-Null
+
+    Write-Log -Message "Release [$index/$($AllReleases.Count)]: $tag"
+
+    foreach ($asset in @($release.assets)) {
+        $safeName = [IO.Path]::GetFileName($asset.name)
+        $path = Join-Path $assetsFolder $safeName
+        $relative = $path.Substring($BaseDir.Length + 1)
+        $previousDigest = $PreviousManifest[$relative]
+        $remoteDigest = $null
+        if ($asset.digest -match '^sha256:([a-fA-F0-9]{64})$') { $remoteDigest = $Matches[1].ToLowerInvariant() }
+        elseif ($asset.digest) { Write-Log -Level WARN -Message "Digest no reconocido para $($asset.name): $($asset.digest)" }
+
+        Invoke-VerifiedDownload -Url $asset.browser_download_url -Path $path -Operation "Asset $tag/$safeName" -ExpectedSize ([long]$asset.size) -ExpectedDigest $remoteDigest -PreviousDigest $(if ($previousDigest) { $previousDigest.SHA256 } else { $null })
+    }
+
+    $sourceZip = Join-Path $folder 'source-code.zip'
+    $relativeZip = $sourceZip.Substring($BaseDir.Length + 1)
+    Invoke-VerifiedDownload -Url $release.zipball_url -Path $sourceZip -Operation "Source ZIP $tag" -PreviousDigest $(if ($PreviousManifest.ContainsKey($relativeZip)) { $PreviousManifest[$relativeZip].SHA256 } else { $null })
+
+    $sourceTar = Join-Path $folder 'source-code.tar.gz'
+    $relativeTar = $sourceTar.Substring($BaseDir.Length + 1)
+    Invoke-VerifiedDownload -Url $release.tarball_url -Path $sourceTar -Operation "Source TAR.GZ $tag" -PreviousDigest $(if ($PreviousManifest.ContainsKey($relativeTar)) { $PreviousManifest[$relativeTar].SHA256 } else { $null })
+
+    $releaseInfo = Join-Path $folder 'release-info.json'
+    $releaseTemp = "$releaseInfo.partial"
+    $release | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $releaseTemp -Encoding UTF8
+    Move-Item -LiteralPath $releaseTemp -Destination $releaseInfo -Force | Out-Null
+}
+
+# -----------------------------------------------------------------------------
+# 5. GIT MIRROR (con registro de fallos)
+# -----------------------------------------------------------------------------
+if (-not $SkipGitMirror) {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        Write-Log -Level WARN -Message 'Git no está instalado. Se omite Git Mirror.'
     }
     else {
-
-        git clone --mirror `
-            "https://github.com/$Owner/$Repo.git" `
-            $MirrorDir
-
-        if ($LASTEXITCODE -ne 0) {
-            throw "Error creando Git Mirror."
+        Write-Log -Message 'Actualizando Git Mirror.'
+        try {
+            Invoke-WithRetry -Operation 'Git Mirror' -Action {
+                if (Test-Path -LiteralPath $MirrorDir) {
+                    & git -C $MirrorDir remote update --prune
+                }
+                else {
+                    & git clone --mirror "https://github.com/$Owner/$Repo.git" $MirrorDir
+                }
+                if ($LASTEXITCODE -ne 0) { throw "Git terminó con código $LASTEXITCODE." }
+            } | Out-Null
+            Write-Log -Level SUCCESS -Message 'Git Mirror actualizado.'
+        }
+        catch {
+            $script:Failures.Add([PSCustomObject]@{ Operation = 'Git Mirror'; File = $MirrorDir; Error = $_.Exception.Message })
+            Write-Log -Level ERROR -Message "Git Mirror falló: $($_.Exception.Message)"
         }
     }
 }
 
-# ============================================================
-# 6. MANIFEST SHA256
-# ============================================================
+# -----------------------------------------------------------------------------
+# 6. MANIFIESTO SHA256 (solo archivos finales; excluye logs y manifiesto)
+# -----------------------------------------------------------------------------
+Write-Log -Message 'Generando manifiesto SHA256.'
+$manifestRows = @()
+$resultByPath = @{}
+foreach ($result in $script:Results) {
+    $resultByPath[$result.File] = $result
+}
+Get-ChildItem -LiteralPath $ReleaseDir -File -Recurse | ForEach-Object {
+    $hash = Get-Sha256 -Path $_.FullName
+    $relative = $_.FullName.Substring($BaseDir.Length + 1)
+    $priorResult = $null
+    $priorManifest = $null
+    if ($resultByPath.ContainsKey($_.FullName)) { $priorResult = $resultByPath[$_.FullName] }
+    if ($PreviousManifest.ContainsKey($relative)) { $priorManifest = $PreviousManifest[$relative] }
 
-Write-Host "`nCalculando SHA256..." -ForegroundColor Cyan
-
-$Manifest = Get-ChildItem $ReleaseDir -File -Recurse |
-    ForEach-Object {
-
-        $Hash = Get-FileHash $_.FullName -Algorithm SHA256
-
-        [PSCustomObject]@{
-            File = $_.FullName.Substring($BaseDir.Length + 1)
-            Size = $_.Length
-            SHA256 = $Hash.Hash
-        }
+    # If a download failed, retain the last known-good expected hash from the
+    # previous manifest. This lets VerifyOnly detect the damaged local file.
+    $expectedHash = $hash
+    if (-not $priorResult -and $priorManifest -and $priorManifest.SHA256) {
+        $expectedHash = $priorManifest.SHA256
     }
 
-$Manifest |
-    Export-Csv `
-        -Path (Join-Path $BaseDir "SHA256-MANIFEST.csv") `
-        -NoTypeInformation `
-        -Encoding UTF8
+    $remoteHash = if ($priorResult -and $priorResult.RemoteSHA256) { $priorResult.RemoteSHA256 } elseif ($priorManifest) { $priorManifest.RemoteSHA256 } else { '' }
+    $verification = if ($remoteHash) { 'GitHub' } elseif ($priorResult) { 'Local' } elseif ($priorManifest -and $priorManifest.Verified) { $priorManifest.Verified } else { 'Unverified' }
 
-# ============================================================
-# 7. RESUMEN
-# ============================================================
+    $manifestRows += [PSCustomObject]@{
+        File         = $relative
+        Size         = $_.Length
+        SHA256       = $expectedHash
+        ActualSHA256 = $hash
+        RemoteSHA256 = $remoteHash
+        Verified     = $verification
+        LastChecked  = (Get-Date).ToString('o')
+    }
+}
 
-$TotalFiles = (Get-ChildItem $ReleaseDir -File -Recurse).Count
+$manifestTemp = "$ManifestPath.partial"
+$manifestRows | Export-Csv -LiteralPath $manifestTemp -NoTypeInformation -Encoding UTF8
+Move-Item -LiteralPath $manifestTemp -Destination $ManifestPath -Force | Out-Null
 
-$TotalSize = (
-    Get-ChildItem $ReleaseDir -File -Recurse |
-    Measure-Object Length -Sum
-).Sum
+# -----------------------------------------------------------------------------
+# 7. REPORTE Y RESUMEN
+# -----------------------------------------------------------------------------
+$report = [PSCustomObject]@{
+    Repository = "$Owner/$Repo"
+    StartedAt = $script:StartedAt.ToString('o')
+    FinishedAt = (Get-Date).ToString('o')
+    Releases = $AllReleases.Count
+    Files = $manifestRows.Count
+    Failures = $script:Failures.Count
+    Results = @($script:Results)
+    Errors = @($script:Failures)
+}
+$reportPath = Join-Path $MetadataDir 'backup-report.json'
+$report | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $reportPath -Encoding UTF8
 
-Write-Host "`n========================================" -ForegroundColor Green
-Write-Host " BACKUP COMPLETADO"
-Write-Host "========================================"
-Write-Host "Repositorio : $Owner/$Repo"
-Write-Host "Releases    : $($AllReleases.Count)"
-Write-Host "Archivos    : $TotalFiles"
-Write-Host "Tamano      : $([math]::Round($TotalSize / 1GB, 2)) GB"
-Write-Host "Ubicacion   : $BaseDir"
-Write-Host "========================================`n" -ForegroundColor Green
+$totalSize = (Get-ChildItem -LiteralPath $ReleaseDir -File -Recurse | Measure-Object -Property Length -Sum).Sum
+Write-Log -Message "Finalizado. Releases: $($AllReleases.Count); archivos: $($manifestRows.Count); tamaño: $([math]::Round($totalSize / 1GB, 2)) GB; errores: $($script:Failures.Count)."
+Write-Log -Message "Manifiesto: $ManifestPath"
+Write-Log -Message "Reporte: $reportPath"
+Write-Log -Message "Log: $script:LogFile"
+
+if ($script:Failures.Count -gt 0) {
+    Write-Log -Level WARN -Message 'El backup terminó con errores. Revisá backup-report.json y el log.'
+    exit 1
+}
+
+Write-Log -Level SUCCESS -Message 'BACKUP COMPLETADO SIN ERRORES.'
+exit 0
