@@ -21,6 +21,11 @@ function Invoke-Git {
         [Parameter(Mandatory = $true)][string]$Operation
     )
 
+    # Windows PowerShell 5.1 turns each stderr line of a native command into an
+    # ErrorRecord when it is redirected, and with ErrorActionPreference = 'Stop'
+    # the first one aborts the script, even on success (git writes progress and
+    # "is okay" messages to stderr). Only the exit code decides success here.
+    $ErrorActionPreference = 'Continue'
     $output = @(& git @Arguments 2>&1)
     $exitCode = $LASTEXITCODE
 
@@ -29,7 +34,47 @@ function Invoke-Git {
         throw "$Operation falló (git exit code $exitCode). $details"
     }
 
-    return $output
+    # Return stdout lines only; stderr messages are informational on success.
+    return @($output | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ })
+}
+
+function Test-BundleRestore {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string[]]$ExpectedHeads
+    )
+
+    # Clone the bundle into a throwaway repository and compare every ref with
+    # the ones the bundle advertises. This proves the bundle can rebuild the
+    # repository without GitHub.
+    # The temporary clone lives next to the bundle (same drive as the backup)
+    # instead of %TEMP%, which may not have room for a large repository.
+    $restoreDir = Join-Path (Split-Path -Parent $Path) (".bundle-restore-" + [guid]::NewGuid().ToString('N'))
+    try {
+        Invoke-Git -Arguments @('clone', '--mirror', '--quiet', $Path, $restoreDir) -Operation 'Restauración de prueba desde el bundle' | Out-Null
+        Invoke-Git -Arguments @('-C', $restoreDir, 'fsck', '--connectivity-only', '--no-progress') -Operation 'Comprobación de conectividad del repositorio restaurado' | Out-Null
+
+        $restored = @(Invoke-Git -Arguments @('-C', $restoreDir, 'for-each-ref', '--format=%(objectname) %(refname)') -Operation 'Lectura de referencias restauradas')
+        $restored = @($restored | Where-Object { $_ } | Sort-Object)
+        $expected = @($ExpectedHeads | Where-Object { $_ -and ($_ -notmatch ' HEAD$') } | Sort-Object)
+
+        $difference = @(Compare-Object -ReferenceObject $expected -DifferenceObject $restored)
+        if ($difference.Count -gt 0) {
+            $missing = @($difference | Where-Object { $_.SideIndicator -eq '<=' } | ForEach-Object { $_.InputObject })
+            $extra = @($difference | Where-Object { $_.SideIndicator -eq '=>' } | ForEach-Object { $_.InputObject })
+            throw ("La restauración de prueba no coincide con el bundle. Faltan: {0}. Sobran: {1}." -f ($missing -join ', '), ($extra -join ', '))
+        }
+
+        return $restored.Count
+    }
+    finally {
+        if (Test-Path -LiteralPath $restoreDir) {
+            Remove-Item -LiteralPath $restoreDir -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $restoreDir) {
+                Write-Warning "No se pudo borrar la carpeta temporal de restauración: $restoreDir"
+            }
+        }
+    }
 }
 
 function Get-Sha256 {
@@ -53,6 +98,13 @@ New-Item -ItemType Directory -Force -Path $bundleDirectory, $reportDirectory | O
 $temporaryBundle = "$BundlePath.partial"
 $backupBundle = "$BundlePath.previous"
 $report = $null
+$promoted = $false
+
+# A run interrupted between the two Move-Item calls below can leave only the
+# .previous copy. Put it back before doing anything else.
+if ((-not (Test-Path -LiteralPath $BundlePath)) -and (Test-Path -LiteralPath $backupBundle)) {
+    Move-Item -LiteralPath $backupBundle -Destination $BundlePath -Force
+}
 
 try {
     # A mirror repository stores branches and tags under refs/*.
@@ -99,6 +151,8 @@ try {
         throw 'El bundle pasó la verificación, pero no contiene referencias.'
     }
 
+    $restoredRefs = Test-BundleRestore -Path $temporaryBundle -ExpectedHeads $bundleHeads
+
     $hash = Get-Sha256 -Path $temporaryBundle
     $size = (Get-Item -LiteralPath $temporaryBundle).Length
 
@@ -112,6 +166,7 @@ try {
 
     try {
         Move-Item -LiteralPath $temporaryBundle -Destination $BundlePath -Force
+        $promoted = $true
     }
     catch {
         if (Test-Path -LiteralPath $backupBundle) {
@@ -126,6 +181,7 @@ try {
     if ($finalHash -ne $hash) {
         throw 'El SHA256 del bundle cambió durante la promoción.'
     }
+    $promoted = $false
 
     if (Test-Path -LiteralPath $backupBundle) {
         Remove-Item -LiteralPath $backupBundle -Force
@@ -142,7 +198,9 @@ try {
         ReferenceCount = $bundleHeads.Count
         References = @($bundleHeads)
         Verification = 'git bundle verify'
-        Message = 'Bundle creado, verificado y promovido correctamente.'
+        RestoreTest = 'PASSED'
+        RestoredReferenceCount = $restoredRefs
+        Message = 'Bundle creado, verificado, restaurado en prueba y promovido correctamente.'
     }
 
     $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $ReportPath -Encoding UTF8
@@ -152,6 +210,11 @@ try {
 catch {
     if (Test-Path -LiteralPath $temporaryBundle) {
         Remove-Item -LiteralPath $temporaryBundle -Force -ErrorAction SilentlyContinue
+    }
+    # If the new bundle was already promoted but a later check failed, remove it
+    # so it never stands in for a validated copy, then restore the previous one.
+    if ($promoted -and (Test-Path -LiteralPath $BundlePath)) {
+        Remove-Item -LiteralPath $BundlePath -Force -ErrorAction SilentlyContinue
     }
     if ((-not (Test-Path -LiteralPath $BundlePath)) -and (Test-Path -LiteralPath $backupBundle)) {
         Move-Item -LiteralPath $backupBundle -Destination $BundlePath -Force
@@ -165,6 +228,7 @@ catch {
         Bundle = $BundlePath
         Error = $_.Exception.Message
     }
-    $failureReport | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $ReportPath -Encoding UTF8
+    # Writing the report must not hide the original error (e.g. disk full).
+    try { $failureReport | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $ReportPath -Encoding UTF8 } catch { }
     throw
 }

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Repository,
     [string]$Owner,
@@ -106,6 +106,51 @@ function Invoke-WithRetry {
 function Get-Sha256 {
     param([Parameter(Mandatory=$true)][string]$Path)
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Invoke-GitCapture {
+    # Runs git and returns its exit code and combined output without letting
+    # stderr lines abort the script under Windows PowerShell 5.1.
+    param([Parameter(Mandatory=$true)][string[]]$Arguments)
+    $ErrorActionPreference = 'Continue'
+    $output = @(& git @Arguments 2>&1 | ForEach-Object { [string]$_ })
+    return [PSCustomObject]@{ ExitCode = $LASTEXITCODE; Output = ($output -join ' ') }
+}
+
+function Test-GitBundleFile {
+    # `git bundle verify` must run inside a repository, so use an empty
+    # temporary one (a full bundle has no prerequisites). It only checks the
+    # header and refs, not the pack data, so the bundle is also restored into
+    # a temporary repository and checked with fsck.
+    param([Parameter(Mandatory=$true)][string]$Path)
+    # Temporary repositories live next to the bundle (same drive as the backup).
+    $tempRoot = Join-Path (Split-Path -Parent $Path) (".bundle-verify-" + [guid]::NewGuid().ToString('N'))
+    $emptyRepo = Join-Path $tempRoot 'empty.git'
+    $restoreRepo = Join-Path $tempRoot 'restore.git'
+    try {
+        $steps = @(
+            @('init', '--quiet', '--bare', $emptyRepo),
+            @('-C', $emptyRepo, 'bundle', 'verify', $Path),
+            @('clone', '--mirror', '--quiet', $Path, $restoreRepo),
+            # Same criterion as at creation time: the clone already ran
+            # index-pack (object hashes and pack checksum); a full fsck would
+            # reject legacy-but-valid objects found in real repositories.
+            @('-C', $restoreRepo, 'fsck', '--connectivity-only', '--no-progress')
+        )
+        foreach ($step in $steps) {
+            $result = Invoke-GitCapture -Arguments $step
+            if ($result.ExitCode -ne 0) { return $result }
+        }
+        return $result
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempRoot) {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $tempRoot) {
+                Write-Warning "No se pudo borrar la carpeta temporal de verificación: $tempRoot"
+            }
+        }
+    }
 }
 
 function Add-Result {
@@ -246,12 +291,18 @@ if ($Owner -notmatch '^[a-zA-Z0-9-]+$' -or $Repo -notmatch '^[a-zA-Z0-9._-]+$') 
     throw 'Nombre de usuario o repositorio no válido.'
 }
 
+# Absolute, normalized path: git resolves relative paths against its own -C
+# directory, and the manifest derives relative names from $BaseDir.
+$Destination = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination))
 $BaseDir = Join-Path $Destination $Repo
 $ReleaseDir = Join-Path $BaseDir 'releases'
 $LogDir = Join-Path $BaseDir 'logs'
 $MetadataDir = Join-Path $BaseDir 'metadata'
 $MirrorDir = Join-Path $Destination "$Repo-git-mirror.git"
 $ManifestPath = Join-Path $BaseDir 'SHA256-MANIFEST.csv'
+$BundlePath = Join-Path $BaseDir "$Repo.bundle"
+$BundleReportPath = Join-Path $MetadataDir 'git-bundle-report.json'
+$BundleScript = Join-Path $PSScriptRoot 'New-GitBundle.ps1'
 $script:LogFile = Join-Path $LogDir ("backup_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
 $script:RetryCount = $RetryCount
 $script:RetryDelaySeconds = $RetryDelaySeconds
@@ -310,6 +361,23 @@ if ($VerifyOnly) {
         }
     }
 
+    if (Test-Path -LiteralPath $BundlePath -PathType Leaf) {
+        if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+            $bad++
+            Write-Log -Level ERROR -Message 'No se puede verificar el Git bundle: Git no está instalado.'
+        }
+        else {
+            $bundleCheck = Test-GitBundleFile -Path $BundlePath
+            if ($bundleCheck.ExitCode -ne 0) {
+                $bad++
+                Write-Log -Level ERROR -Message ("Git bundle inválido: {0}" -f $bundleCheck.Output)
+            }
+            else {
+                Write-Log -Level SUCCESS -Message "Git bundle: verify, restauración de prueba y fsck correctos ($Repo.bundle)."
+            }
+        }
+    }
+
     Write-Log -Message "Verificación terminada. Revisados: $checked; con errores: $bad."
     if ($bad -gt 0) { exit 2 }
     exit 0
@@ -344,7 +412,9 @@ Write-Log -Level SUCCESS -Message "Releases encontrados: $($AllReleases.Count)"
 # Save fresh release index atomically.
 $indexPath = Join-Path $BaseDir 'releases-index.json'
 $indexTemp = "$indexPath.partial"
-$AllReleases | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $indexTemp -Encoding UTF8
+# -InputObject keeps an empty release list as "[]"; piping an empty array
+# would write nothing and leave no file to promote.
+ConvertTo-Json -InputObject @($AllReleases) -Depth 40 | Set-Content -LiteralPath $indexTemp -Encoding UTF8
 Move-Item -LiteralPath $indexTemp -Destination $indexPath -Force | Out-Null
 
 # -----------------------------------------------------------------------------
@@ -394,27 +464,70 @@ foreach ($release in $AllReleases) {
 # -----------------------------------------------------------------------------
 if (-not $SkipGitMirror) {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-        Write-Log -Level WARN -Message 'Git no está instalado. Se omite Git Mirror.'
+        Write-Log -Level WARN -Message 'Git no está instalado. Se omiten el Git Mirror y el Git bundle.'
     }
     else {
+        $mirrorUpdated = $false
         Write-Log -Message 'Actualizando Git Mirror.'
         try {
             Invoke-WithRetry -Operation 'Git Mirror' -Action {
-                if (Test-Path -LiteralPath $MirrorDir) {
-                    & git -C $MirrorDir remote update --prune
+                # Invoke-GitCapture keeps git's stderr progress from becoming a
+                # terminating error when output is redirected (Windows PowerShell 5.1).
+                $gitArgs = if (Test-Path -LiteralPath $MirrorDir) {
+                    @('-C', $MirrorDir, 'remote', 'update', '--prune')
                 }
                 else {
-                    & git clone --mirror "https://github.com/$Owner/$Repo.git" $MirrorDir
+                    @('clone', '--mirror', "https://github.com/$Owner/$Repo.git", $MirrorDir)
                 }
-                if ($LASTEXITCODE -ne 0) { throw "Git terminó con código $LASTEXITCODE." }
+                $gitResult = Invoke-GitCapture -Arguments $gitArgs
+                if ($gitResult.ExitCode -ne 0) { throw "Git terminó con código $($gitResult.ExitCode). $($gitResult.Output)" }
             } | Out-Null
             Write-Log -Level SUCCESS -Message 'Git Mirror actualizado.'
+            $mirrorUpdated = $true
         }
         catch {
             $script:Failures.Add([PSCustomObject]@{ Operation = 'Git Mirror'; File = $MirrorDir; Error = $_.Exception.Message })
             Write-Log -Level ERROR -Message "Git Mirror falló: $($_.Exception.Message)"
         }
+
+        # ---------------------------------------------------------------------
+        # 5b. GIT BUNDLE (solo con un mirror actualizado en esta ejecución)
+        # ---------------------------------------------------------------------
+        if ($mirrorUpdated) {
+            Write-Log -Message 'Generando Git bundle.'
+            try {
+                if (-not (Test-Path -LiteralPath $BundleScript -PathType Leaf)) {
+                    throw "No se encontró el generador de bundle: $BundleScript"
+                }
+
+                & $BundleScript -Repository "$Owner/$Repo" -MirrorPath $MirrorDir -BundlePath $BundlePath -ReportPath $BundleReportPath | Out-Null
+
+                $bundleReport = Get-Content -LiteralPath $BundleReportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                switch ($bundleReport.Status) {
+                    'CREATED_VERIFIED' {
+                        Write-Log -Level SUCCESS -Message ("Git bundle creado, verificado y restaurado en prueba: {0} ({1} referencias)." -f $BundlePath, $bundleReport.ReferenceCount)
+                        Add-Result -File $BundlePath -Status 'BUNDLE_VERIFIED' -LocalSHA256 $bundleReport.SHA256 -RemoteSHA256 '' -Message 'Git bundle verificado con git bundle verify y restauración de prueba.'
+                    }
+                    'SKIPPED_EMPTY' {
+                        Write-Log -Level WARN -Message 'El repositorio no tiene historial Git; no se generó bundle.'
+                    }
+                    default {
+                        throw "Estado inesperado del bundle: $($bundleReport.Status)"
+                    }
+                }
+            }
+            catch {
+                $script:Failures.Add([PSCustomObject]@{ Operation = 'Git Bundle'; File = $BundlePath; Error = $_.Exception.Message })
+                Write-Log -Level ERROR -Message "Git bundle falló (se conserva el bundle anterior, si existía): $($_.Exception.Message)"
+            }
+        }
+        else {
+            Write-Log -Level WARN -Message 'No se regenera el Git bundle porque el mirror no se actualizó.'
+        }
     }
+}
+else {
+    Write-Log -Message 'Git Mirror omitido (-SkipGitMirror); tampoco se regenera el Git bundle.'
 }
 
 # -----------------------------------------------------------------------------
@@ -426,7 +539,15 @@ $resultByPath = @{}
 foreach ($result in $script:Results) {
     $resultByPath[$result.File] = $result
 }
-Get-ChildItem -LiteralPath $ReleaseDir -File -Recurse | ForEach-Object {
+$filesToManifest = @(Get-ChildItem -LiteralPath $ReleaseDir -File -Recurse)
+if (Test-Path -LiteralPath $BundlePath -PathType Leaf) {
+    $filesToManifest += Get-Item -LiteralPath $BundlePath
+}
+elseif ($PreviousManifest.ContainsKey("$Repo.bundle")) {
+    $script:Failures.Add([PSCustomObject]@{ Operation = 'Git Bundle'; File = $BundlePath; Error = 'El bundle registrado en el manifiesto anterior ya no existe.' })
+    Write-Log -Level ERROR -Message 'Falta el Git bundle registrado en el manifiesto anterior.'
+}
+$filesToManifest | ForEach-Object {
     $hash = Get-Sha256 -Path $_.FullName
     $relative = $_.FullName.Substring($BaseDir.Length + 1)
     $priorResult = $null
@@ -455,6 +576,11 @@ Get-ChildItem -LiteralPath $ReleaseDir -File -Recurse | ForEach-Object {
     }
 }
 
+# Keep the missing bundle's last known row so -VerifyOnly keeps reporting it.
+if (-not (Test-Path -LiteralPath $BundlePath -PathType Leaf) -and $PreviousManifest.ContainsKey("$Repo.bundle")) {
+    $manifestRows += $PreviousManifest["$Repo.bundle"]
+}
+
 $manifestTemp = "$ManifestPath.partial"
 $manifestRows | Export-Csv -LiteralPath $manifestTemp -NoTypeInformation -Encoding UTF8
 Move-Item -LiteralPath $manifestTemp -Destination $ManifestPath -Force | Out-Null
@@ -469,8 +595,8 @@ $report = [PSCustomObject]@{
     Releases = $AllReleases.Count
     Files = $manifestRows.Count
     Failures = $script:Failures.Count
-    Results = @($script:Results)
-    Errors = @($script:Failures)
+    Results = $script:Results.ToArray()
+    Errors = $script:Failures.ToArray()
 }
 $reportPath = Join-Path $MetadataDir 'backup-report.json'
 $report | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $reportPath -Encoding UTF8
