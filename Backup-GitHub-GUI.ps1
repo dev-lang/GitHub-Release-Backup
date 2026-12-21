@@ -1,0 +1,583 @@
+﻿[CmdletBinding()]
+param()
+
+# Interfaz gráfica para Backup-GitHub.ps1 (Windows PowerShell 5.1 o PowerShell 7+ en Windows).
+# Ejecuta Backup-GitHub.ps1 en un proceso aparte y muestra su salida en vivo,
+# así la ventana no se congela y el script de backup sigue siendo el mismo.
+
+$ErrorActionPreference = 'Stop'
+
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    throw 'La interfaz gráfica requiere Windows.'
+}
+
+# Los diálogos de Windows Forms (por ejemplo, elegir carpeta) necesitan un hilo STA.
+if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.ApartmentState]::STA) {
+    $hostPath = (Get-Process -Id $PID).Path
+    Start-Process -FilePath $hostPath -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath)
+    )
+    return
+}
+
+$BackupScript = Join-Path $PSScriptRoot 'Backup-GitHub.ps1'
+$SettingsDir = Join-Path $env:APPDATA 'GitHub-Release-Backup'
+$SettingsPath = Join-Path $SettingsDir 'gui-settings.json'
+$script:LogFilePath = $null
+
+# -----------------------------------------------------------------------------
+# Funciones sin interfaz (armado de comandos, lectura de salida, configuración)
+# -----------------------------------------------------------------------------
+function ConvertTo-PSLiteral {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
+    return "'" + ($Value -replace "'", "''") + "'"
+}
+
+function Resolve-RepositoryInput {
+    # Acepta una URL de GitHub o "dueño/repo" y devuelve dueño, repo y URL.
+    param([string]$Text)
+    $value = ([string]$Text).Trim()
+    if ($value -match '^https?://(?:www\.)?github\.com/([^/]+)/([^/?#]+)') {
+        $owner = $Matches[1]
+        $repo = $Matches[2] -replace '\.git$', ''
+    }
+    elseif ($value -match '^([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$') {
+        $owner = $Matches[1]
+        $repo = $Matches[2] -replace '\.git$', ''
+    }
+    else {
+        return $null
+    }
+    if ($owner -notmatch '^[A-Za-z0-9-]+$' -or $repo -notmatch '^[A-Za-z0-9._-]+$') {
+        return $null
+    }
+    return [PSCustomObject]@{
+        Owner = $owner
+        Repo  = $repo
+        Url   = "https://github.com/$owner/$repo"
+    }
+}
+
+function New-BackupCommand {
+    # Arma el comando que corre el proceso hijo. La salida se fuerza a UTF-8 y
+    # el código de salida del script se propaga; si el script lanza una
+    # excepción (por ejemplo, un parámetro inválido) el proceso termina con 1.
+    param(
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [Parameter(Mandatory = $true)][hashtable]$Parameters,
+        [string[]]$Switches = @()
+    )
+    $parts = @()
+    foreach ($name in ($Parameters.Keys | Sort-Object)) {
+        $parts += ('-{0} {1}' -f $name, (ConvertTo-PSLiteral -Value ([string]$Parameters[$name])))
+    }
+    foreach ($switchName in $Switches) {
+        $parts += "-$switchName"
+    }
+
+    $command = @"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+`$OutputEncoding = [System.Text.Encoding]::UTF8
+`$ProgressPreference = 'SilentlyContinue'
+try {
+    # *>&1 sends every stream (Write-Host, warnings, errors) to stdout as plain
+    # text. Otherwise Windows PowerShell 5.1 serializes them to stderr as CLIXML
+    # (including one record per download progress update).
+    & $(ConvertTo-PSLiteral -Value $ScriptPath) $($parts -join ' ') *>&1 | ForEach-Object {
+        if (`$_ -is [System.Management.Automation.ErrorRecord]) { '[ERROR] ' + `$_.Exception.Message } else { [string]`$_ }
+    }
+    if (`$null -eq `$LASTEXITCODE) { exit 0 }
+    exit `$LASTEXITCODE
+}
+catch {
+    Write-Output ('[ERROR] ' + `$_.Exception.Message)
+    exit 1
+}
+"@
+    return $command
+}
+
+function Start-BackupProcess {
+    param([Parameter(Mandatory = $true)][string]$Command)
+
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = (Get-Process -Id $PID).Path
+    $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -InputFormat Text -OutputFormat Text -EncodedCommand $encoded"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+
+    $process = [System.Diagnostics.Process]::Start($psi)
+    return [PSCustomObject]@{
+        Process = $process
+        Streams = @(
+            [PSCustomObject]@{ Reader = $process.StandardOutput; Task = $null; Done = $false; IsError = $false; ClixmlNoticeShown = $false },
+            [PSCustomObject]@{ Reader = $process.StandardError;  Task = $null; Done = $false; IsError = $true;  ClixmlNoticeShown = $false }
+        )
+    }
+}
+
+function Read-AvailableLines {
+    # Devuelve las líneas ya disponibles sin bloquear. Se llama desde un timer
+    # del hilo de la interfaz, así no hacen falta eventos en otros hilos.
+    param([Parameter(Mandatory = $true)]$Run)
+    $lines = New-Object System.Collections.Generic.List[object]
+    foreach ($stream in $Run.Streams) {
+        while (-not $stream.Done) {
+            if ($null -eq $stream.Task) {
+                $stream.Task = $stream.Reader.ReadLineAsync()
+            }
+            if (-not $stream.Task.IsCompleted) { break }
+            $line = $stream.Task.Result
+            $stream.Task = $null
+            if ($null -eq $line) {
+                $stream.Done = $true
+            }
+            else {
+                # Quita códigos de color ANSI ([char]27 funciona también en 5.1, que no conoce `e).
+                $clean = $line -replace ([string][char]27 + '\[[0-9;?]*[A-Za-z]'), ''
+                # Safety net: never show serialized PowerShell streams (CLIXML).
+                if ($stream.IsError -and ($clean -like '#< CLIXML*' -or $clean -like '<Objs *')) {
+                    if (-not $stream.ClixmlNoticeShown) {
+                        $stream.ClixmlNoticeShown = $true
+                        $lines.Add([PSCustomObject]@{ Text = '(se omitió salida interna de PowerShell en formato CLIXML)'; IsError = $true })
+                    }
+                    continue
+                }
+                if ($clean.Length -gt 2000) { $clean = $clean.Substring(0, 2000) + ' …(línea recortada)' }
+                $lines.Add([PSCustomObject]@{ Text = $clean; IsError = $stream.IsError })
+            }
+        }
+    }
+    $finished = (@($Run.Streams | Where-Object { -not $_.Done }).Count -eq 0) -and $Run.Process.HasExited
+    return [PSCustomObject]@{ Lines = $lines.ToArray(); Finished = $finished }
+}
+
+function New-GuiLogPath {
+    # Cada ejecución se guarda en un .log junto a los scripts (carpeta logs).
+    # Si esa carpeta no admite escritura, se usa %LOCALAPPDATA%.
+    param([string]$Mode, [string]$RepoName)
+    $fileName = 'gui_{0}_{1}_{2}.log' -f (Get-Date -Format 'yyyyMMdd_HHmmss'), $Mode.ToLowerInvariant(), ($RepoName -replace '[^A-Za-z0-9._-]', '_')
+    foreach ($dir in @((Join-Path $PSScriptRoot 'logs'), (Join-Path $env:LOCALAPPDATA 'GitHub-Release-Backup\logs'))) {
+        try {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $path = Join-Path $dir $fileName
+            [IO.File]::WriteAllText($path, '', (New-Object System.Text.UTF8Encoding($true)))
+            return $path
+        }
+        catch { }
+    }
+    return $null
+}
+
+function Get-DefaultDestination {
+    if (Test-Path -LiteralPath 'D:\') { return 'D:\GitHub-Backups' }
+    return (Join-Path $env:USERPROFILE 'GitHub-Backups')
+}
+
+function Read-GuiSettings {
+    $defaults = [PSCustomObject]@{
+        Repository        = ''
+        Destination       = (Get-DefaultDestination)
+        SkipGitMirror     = $false
+        RetryCount        = 5
+        RetryDelaySeconds = 3
+    }
+    try {
+        if (Test-Path -LiteralPath $SettingsPath) {
+            $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds') {
+                if ($null -ne $saved.$name -and [string]$saved.$name -ne '') { $defaults.$name = $saved.$name }
+            }
+        }
+    }
+    catch { }
+    return $defaults
+}
+
+function Save-GuiSettings {
+    param([Parameter(Mandatory = $true)]$Settings)
+    try {
+        New-Item -ItemType Directory -Force -Path $SettingsDir | Out-Null
+        $Settings | ConvertTo-Json | Set-Content -LiteralPath $SettingsPath -Encoding UTF8
+    }
+    catch { }
+}
+
+# -----------------------------------------------------------------------------
+# Interfaz
+# -----------------------------------------------------------------------------
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+if (-not (Test-Path -LiteralPath $BackupScript -PathType Leaf)) {
+    [System.Windows.Forms.MessageBox]::Show(
+        "No se encontró Backup-GitHub.ps1 en:`n$PSScriptRoot`n`nDejá Backup-GitHub-GUI.ps1 en la misma carpeta que el script de backup.",
+        'GitHub Release Backup', 'OK', 'Error') | Out-Null
+    return
+}
+
+$settings = Read-GuiSettings
+$script:CurrentRun = $null
+$script:CurrentMode = $null
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'GitHub Release Backup'
+$form.StartPosition = 'CenterScreen'
+$form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+$form.ClientSize = New-Object System.Drawing.Size(760, 560)
+$form.MinimumSize = New-Object System.Drawing.Size(640, 480)
+
+$layout = New-Object System.Windows.Forms.TableLayoutPanel
+$layout.Dock = 'Fill'
+$layout.Padding = New-Object System.Windows.Forms.Padding(10)
+$layout.ColumnCount = 3
+$layout.RowCount = 7
+[void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('AutoSize')))
+[void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', 100)))
+[void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('AutoSize')))
+for ($i = 0; $i -lt 5; $i++) { [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize'))) }
+[void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Percent', 100)))
+[void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
+$form.Controls.Add($layout)
+
+function New-Label([string]$Text) {
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = $Text
+    $label.AutoSize = $true
+    $label.Anchor = 'Left'
+    $label.Margin = New-Object System.Windows.Forms.Padding(3, 8, 6, 3)
+    return $label
+}
+
+# Fila 0: repositorio
+$layout.Controls.Add((New-Label 'Repositorio:'), 0, 0)
+$txtRepo = New-Object System.Windows.Forms.TextBox
+$txtRepo.Dock = 'Fill'
+$txtRepo.Margin = New-Object System.Windows.Forms.Padding(3, 5, 3, 3)
+$txtRepo.Text = [string]$settings.Repository
+$layout.Controls.Add($txtRepo, 1, 0)
+$layout.SetColumnSpan($txtRepo, 2)
+
+$lblRepoHint = New-Object System.Windows.Forms.Label
+$lblRepoHint.Text = 'URL de GitHub (https://github.com/dueño/repo) o dueño/repo'
+$lblRepoHint.AutoSize = $true
+$lblRepoHint.ForeColor = [System.Drawing.SystemColors]::GrayText
+$layout.Controls.Add($lblRepoHint, 1, 1)
+$layout.SetColumnSpan($lblRepoHint, 2)
+
+# Fila 2: destino
+$layout.Controls.Add((New-Label 'Carpeta de destino:'), 0, 2)
+$txtDest = New-Object System.Windows.Forms.TextBox
+$txtDest.Dock = 'Fill'
+$txtDest.Margin = New-Object System.Windows.Forms.Padding(3, 5, 3, 3)
+$txtDest.Text = [string]$settings.Destination
+$layout.Controls.Add($txtDest, 1, 2)
+$btnBrowse = New-Object System.Windows.Forms.Button
+$btnBrowse.Text = 'Elegir...'
+$btnBrowse.AutoSize = $true
+$layout.Controls.Add($btnBrowse, 2, 2)
+
+# Fila 3: opciones
+$options = New-Object System.Windows.Forms.FlowLayoutPanel
+$options.AutoSize = $true
+$options.WrapContents = $true
+$options.Dock = 'Fill'
+$chkSkipMirror = New-Object System.Windows.Forms.CheckBox
+$chkSkipMirror.Text = 'Omitir Git mirror y bundle'
+$chkSkipMirror.AutoSize = $true
+$chkSkipMirror.Checked = [bool]$settings.SkipGitMirror
+$chkSkipMirror.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
+$lblRetry = New-Label 'Reintentos:'
+$numRetry = New-Object System.Windows.Forms.NumericUpDown
+$numRetry.Minimum = 1; $numRetry.Maximum = 10; $numRetry.Width = 55
+$numRetry.Value = [Math]::Min(10, [Math]::Max(1, [int]$settings.RetryCount))
+$lblDelay = New-Label 'Espera inicial (s):'
+$lblDelay.Margin = New-Object System.Windows.Forms.Padding(18, 8, 6, 3)
+$numDelay = New-Object System.Windows.Forms.NumericUpDown
+$numDelay.Minimum = 1; $numDelay.Maximum = 60; $numDelay.Width = 55
+$numDelay.Value = [Math]::Min(60, [Math]::Max(1, [int]$settings.RetryDelaySeconds))
+$options.Controls.AddRange(@($chkSkipMirror, $lblRetry, $numRetry, $lblDelay, $numDelay))
+$layout.Controls.Add($options, 1, 3)
+$layout.SetColumnSpan($options, 2)
+
+# Fila 4: botones
+$buttons = New-Object System.Windows.Forms.FlowLayoutPanel
+$buttons.AutoSize = $true
+$buttons.Dock = 'Fill'
+$btnBackup = New-Object System.Windows.Forms.Button
+$btnBackup.Text = 'Hacer backup'
+$btnBackup.AutoSize = $true
+$btnVerify = New-Object System.Windows.Forms.Button
+$btnVerify.Text = 'Verificar backup'
+$btnVerify.AutoSize = $true
+$btnCancel = New-Object System.Windows.Forms.Button
+$btnCancel.Text = 'Cancelar'
+$btnCancel.AutoSize = $true
+$btnCancel.Enabled = $false
+$btnOpen = New-Object System.Windows.Forms.Button
+$btnOpen.Text = 'Abrir carpeta'
+$btnOpen.AutoSize = $true
+$btnOpenLog = New-Object System.Windows.Forms.Button
+$btnOpenLog.Text = 'Abrir registro (.log)'
+$btnOpenLog.AutoSize = $true
+$btnOpenLog.Enabled = $false
+$buttons.Controls.AddRange(@($btnBackup, $btnVerify, $btnCancel, $btnOpen, $btnOpenLog))
+$layout.Controls.Add($buttons, 0, 4)
+$layout.SetColumnSpan($buttons, 3)
+
+# Fila 5: registro
+$txtLog = New-Object System.Windows.Forms.TextBox
+$txtLog.Multiline = $true
+$txtLog.ReadOnly = $true
+$txtLog.ScrollBars = 'Both'
+$txtLog.WordWrap = $false
+$txtLog.Dock = 'Fill'
+$txtLog.Font = New-Object System.Drawing.Font('Consolas', 9)
+$txtLog.BackColor = [System.Drawing.SystemColors]::Window
+$layout.Controls.Add($txtLog, 0, 5)
+$layout.SetColumnSpan($txtLog, 3)
+
+# Fila 6: estado
+$lblStatus = New-Object System.Windows.Forms.Label
+$lblStatus.AutoSize = $true
+$lblStatus.Text = 'Listo.'
+$lblStatus.Margin = New-Object System.Windows.Forms.Padding(3, 6, 3, 3)
+$layout.Controls.Add($lblStatus, 0, 6)
+$layout.SetColumnSpan($lblStatus, 3)
+
+$form.AcceptButton = $btnBackup
+
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 200
+
+function Add-LogLine([string]$Text) {
+    $txtLog.AppendText($Text + [Environment]::NewLine)
+    if ($script:LogFilePath) {
+        try { [IO.File]::AppendAllText($script:LogFilePath, $Text + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false))) }
+        catch { $script:LogFilePath = $null }
+    }
+}
+
+function Set-Status([string]$Text, [System.Drawing.Color]$Color) {
+    $lblStatus.Text = $Text
+    $lblStatus.ForeColor = $Color
+}
+
+function Set-Running([bool]$Running) {
+    foreach ($control in @($txtRepo, $txtDest, $btnBrowse, $chkSkipMirror, $numRetry, $numDelay, $btnBackup, $btnVerify)) {
+        $control.Enabled = -not $Running
+    }
+    $btnCancel.Enabled = $Running
+}
+
+function Get-ValidatedInput {
+    $repoInfo = Resolve-RepositoryInput -Text $txtRepo.Text
+    if (-not $repoInfo) {
+        [System.Windows.Forms.MessageBox]::Show('Ingresá una URL de GitHub válida (https://github.com/dueño/repo) o dueño/repo.', 'GitHub Release Backup', 'OK', 'Warning') | Out-Null
+        $txtRepo.Focus() | Out-Null
+        return $null
+    }
+    $destination = $txtDest.Text.Trim()
+    if (-not $destination) {
+        [System.Windows.Forms.MessageBox]::Show('Elegí una carpeta de destino.', 'GitHub Release Backup', 'OK', 'Warning') | Out-Null
+        $txtDest.Focus() | Out-Null
+        return $null
+    }
+    try { $destination = [IO.Path]::GetFullPath($destination) }
+    catch {
+        [System.Windows.Forms.MessageBox]::Show("La carpeta de destino no es válida:`n$destination", 'GitHub Release Backup', 'OK', 'Warning') | Out-Null
+        return $null
+    }
+    return [PSCustomObject]@{ Repo = $repoInfo; Destination = $destination }
+}
+
+function Start-Run([string]$Mode) {
+    $inputValues = Get-ValidatedInput
+    if (-not $inputValues) { return }
+
+    Save-GuiSettings ([PSCustomObject]@{
+        Repository        = $txtRepo.Text.Trim()
+        Destination       = $inputValues.Destination
+        SkipGitMirror     = $chkSkipMirror.Checked
+        RetryCount        = [int]$numRetry.Value
+        RetryDelaySeconds = [int]$numDelay.Value
+    })
+
+    $parameters = @{
+        Repository  = $inputValues.Repo.Url
+        Destination = $inputValues.Destination
+    }
+    $switches = @()
+    if ($Mode -eq 'Verify') {
+        $switches += 'VerifyOnly'
+    }
+    else {
+        $parameters.RetryCount = [int]$numRetry.Value
+        $parameters.RetryDelaySeconds = [int]$numDelay.Value
+        if ($chkSkipMirror.Checked) { $switches += 'SkipGitMirror' }
+    }
+
+    $txtLog.Clear()
+    $script:LogFilePath = New-GuiLogPath -Mode $Mode -RepoName ("{0}_{1}" -f $inputValues.Repo.Owner, $inputValues.Repo.Repo)
+    $btnOpenLog.Enabled = [bool]$script:LogFilePath
+    $title = if ($Mode -eq 'Verify') { 'Verificando' } else { 'Backup de' }
+    Add-LogLine ("=== {0} {1}/{2} en {3} ===" -f $title, $inputValues.Repo.Owner, $inputValues.Repo.Repo, $inputValues.Destination)
+
+    try {
+        $command = New-BackupCommand -ScriptPath $BackupScript -Parameters $parameters -Switches $switches
+        $script:CurrentRun = Start-BackupProcess -Command $command
+    }
+    catch {
+        Add-LogLine "[ERROR] No se pudo iniciar el proceso: $($_.Exception.Message)"
+        Add-LogFileHint
+        Set-Status 'No se pudo iniciar.' ([System.Drawing.Color]::Firebrick)
+        return
+    }
+
+    $script:CurrentMode = $Mode
+    Set-Running $true
+    Set-Status ($(if ($Mode -eq 'Verify') { 'Verificando backup...' } else { 'Haciendo backup...' })) ([System.Drawing.SystemColors]::ControlText)
+    $timer.Start()
+}
+
+function Stop-CurrentRun {
+    if (-not $script:CurrentRun) { return }
+    $process = $script:CurrentRun.Process
+    if (-not $process.HasExited) {
+        # taskkill /T termina también los procesos hijos (git, descargas).
+        & "$env:SystemRoot\System32\taskkill.exe" /PID $process.Id /T /F 2>&1 | Out-Null
+    }
+}
+
+function Add-LogFileHint {
+    if ($script:LogFilePath) {
+        $path = $script:LogFilePath
+        Add-LogLine "Registro guardado en: $path"
+        $script:LogFilePath = $null
+        $script:LastLogFilePath = $path
+    }
+    else {
+        $txtLog.AppendText('[AVISO] No se pudo guardar el registro en un archivo.' + [Environment]::NewLine)
+    }
+}
+
+function Complete-Run {
+    $timer.Stop()
+    $run = $script:CurrentRun
+    $exitCode = $run.Process.ExitCode
+    $run.Process.Dispose()
+    $script:CurrentRun = $null
+    Set-Running $false
+
+    if ($script:Cancelled) {
+        Add-LogLine '=== Cancelado. Las descargas incompletas (.partial) se reintentan en la próxima ejecución. ==='
+        Add-LogFileHint
+        Set-Status 'Cancelado.' ([System.Drawing.Color]::DarkOrange)
+        $script:Cancelled = $false
+        return
+    }
+
+    switch ($exitCode) {
+        0 {
+            $message = if ($script:CurrentMode -eq 'Verify') { 'Verificación correcta: todos los archivos están bien.' } else { 'Backup completado sin errores.' }
+            Set-Status $message ([System.Drawing.Color]::ForestGreen)
+        }
+        2 {
+            Set-Status 'La verificación encontró archivos faltantes o modificados (código 2). Revisá el registro.' ([System.Drawing.Color]::Firebrick)
+        }
+        default {
+            Set-Status ("Terminó con errores (código {0}). Revisá el registro." -f $exitCode) ([System.Drawing.Color]::Firebrick)
+        }
+    }
+    Add-LogLine ("=== Fin (código de salida {0}) ===" -f $exitCode)
+    Add-LogFileHint
+}
+
+$timer.Add_Tick({
+    if (-not $script:CurrentRun) { $timer.Stop(); return }
+    try {
+        $result = Read-AvailableLines -Run $script:CurrentRun
+        foreach ($line in $result.Lines) {
+            if ($line.IsError) { Add-LogLine ('[stderr] ' + $line.Text) } else { Add-LogLine $line.Text }
+        }
+        if ($result.Finished) { Complete-Run }
+    }
+    catch {
+        $timer.Stop()
+        Add-LogLine "[ERROR] $($_.Exception.Message)"
+        Set-Running $false
+    }
+})
+
+$btnBrowse.Add_Click({
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = 'Carpeta donde se guardan los backups'
+    $dialog.ShowNewFolderButton = $true
+    if ($txtDest.Text -and (Test-Path -LiteralPath $txtDest.Text)) { $dialog.SelectedPath = $txtDest.Text }
+    if ($dialog.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+        $txtDest.Text = $dialog.SelectedPath
+    }
+    $dialog.Dispose()
+})
+
+$btnOpenLog.Add_Click({
+    $path = if ($script:LogFilePath) { $script:LogFilePath } else { $script:LastLogFilePath }
+    if ($path -and (Test-Path -LiteralPath $path)) {
+        Start-Process -FilePath 'notepad.exe' -ArgumentList ('"{0}"' -f $path)
+    }
+})
+
+$btnBackup.Add_Click({ Start-Run 'Backup' })
+$btnVerify.Add_Click({ Start-Run 'Verify' })
+
+$btnCancel.Add_Click({
+    $answer = [System.Windows.Forms.MessageBox]::Show('¿Cancelar la ejecución en curso?', 'GitHub Release Backup', 'YesNo', 'Question')
+    if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+        $script:Cancelled = $true
+        Set-Status 'Cancelando...' ([System.Drawing.Color]::DarkOrange)
+        Stop-CurrentRun
+    }
+})
+
+$btnOpen.Add_Click({
+    $destination = $txtDest.Text.Trim()
+    if (-not $destination) { return }
+    $target = $destination
+    $repoInfo = Resolve-RepositoryInput -Text $txtRepo.Text
+    if ($repoInfo) {
+        $repoFolder = Join-Path $destination $repoInfo.Repo
+        if (Test-Path -LiteralPath $repoFolder) { $target = $repoFolder }
+    }
+    if (Test-Path -LiteralPath $target) {
+        Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $target)
+    }
+    else {
+        [System.Windows.Forms.MessageBox]::Show("La carpeta todavía no existe:`n$target", 'GitHub Release Backup', 'OK', 'Information') | Out-Null
+    }
+})
+
+$form.Add_FormClosing({
+    param($eventSender, $e)
+    if ($script:CurrentRun -and -not $script:CurrentRun.Process.HasExited) {
+        $answer = [System.Windows.Forms.MessageBox]::Show('Hay una ejecución en curso. ¿Cancelarla y cerrar?', 'GitHub Release Backup', 'YesNo', 'Warning')
+        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) {
+            $e.Cancel = $true
+            return
+        }
+        $timer.Stop()
+        Stop-CurrentRun
+    }
+})
+
+$script:Cancelled = $false
+$script:LastLogFilePath = $null
+[void]$form.ShowDialog()
+$timer.Dispose()
+$form.Dispose()

@@ -28,6 +28,18 @@ A PowerShell utility to back up GitHub releases, downloadable assets, source arc
 
 Public repositories can be backed up without a GitHub account or token. GitHub API rate limits still apply.
 
+## Graphical interface
+
+Double-click `Backup-GitHub-GUI.cmd` (or run `Backup-GitHub-GUI.ps1`) to open a window where you can:
+
+- Enter a repository as a GitHub URL or `owner/repo`.
+- Choose the destination folder.
+- Set the Git mirror/bundle and retry options.
+- Run a backup or verify an existing one, and follow the live output.
+- Cancel a running backup and open the backup folder.
+
+The interface runs `Backup-GitHub.ps1` in a separate PowerShell process, so it does exactly what the command line does and the window stays responsive. Keep all `.ps1` and `.cmd` files in the same folder. Each run's output is also saved to `logs\gui_YYYYMMDD_HHMMSS_<mode>_<owner>_<repo>.log` next to the scripts (or in `%LOCALAPPDATA%\GitHub-Release-Backup\logs` if that folder is not writable); use **Abrir registro (.log)** to open it. The last values used are saved in `%APPDATA%\GitHub-Release-Backup\gui-settings.json`.
+
 ## Usage
 
 ### Back up a repository using its URL

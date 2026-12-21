@@ -11,6 +11,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# The progress bar of Invoke-WebRequest slows downloads heavily in Windows
+# PowerShell 5.1 and floods redirected output; the log already reports progress.
+$ProgressPreference = 'SilentlyContinue'
 $script:StartedAt = Get-Date
 $script:Failures = New-Object System.Collections.Generic.List[object]
 $script:Results = New-Object System.Collections.Generic.List[object]
