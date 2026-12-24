@@ -34,27 +34,39 @@ function ConvertTo-PSLiteral {
 }
 
 function Resolve-RepositoryInput {
-    # Acepta una URL de GitHub o "dueño/repo" y devuelve dueño, repo y URL.
-    param([string]$Text)
+    # Acepta la URL de un repositorio (GitHub, GitLab, Codeberg, Gitea/Forgejo)
+    # o "dueño/repo" para GitHub. La validación completa la hace Backup-GitHub.ps1;
+    # acá solo se arma la URL y el nombre de la carpeta del backup.
+    param([string]$Text, [string]$Provider = 'Auto')
     $value = ([string]$Text).Trim()
-    if ($value -match '^https?://(?:www\.)?github\.com/([^/]+)/([^/?#]+)') {
-        $owner = $Matches[1]
-        $repo = $Matches[2] -replace '\.git$', ''
+    if ($value -match '^([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$') {
+        $value = "https://github.com/$($Matches[1])/$($Matches[2])"
     }
-    elseif ($value -match '^([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$') {
-        $owner = $Matches[1]
-        $repo = $Matches[2] -replace '\.git$', ''
+    if ($value -notmatch '^(https?)://([^/?#]+)(/[^?#]*)?') { return $null }
+    $hostName = $Matches[2].ToLowerInvariant() -replace '^www\.', ''
+    $path = [string]$Matches[3]
+    $hasProjectSeparator = $path -match '/-/'
+    $path = ($path -split '/-/')[0]
+    $segments = @($path.Trim('/') -split '/' | Where-Object { $_ })
+    if ($segments.Count -lt 2) { return $null }
+    $segments[$segments.Count - 1] = $segments[$segments.Count - 1] -replace '\.git$', ''
+
+    # GitLab admite grupos/subgrupos: el proyecto es el último segmento.
+    $gitLabStyle = ($Provider -eq 'GitLab') -or ($hostName -eq 'gitlab.com') -or $hasProjectSeparator -or
+        (($Provider -eq 'Auto') -and ($hostName -notin @('github.com', 'codeberg.org', 'gitea.com')) -and $segments.Count -gt 2)
+    if ($gitLabStyle) {
+        $owner = ($segments[0..($segments.Count - 2)]) -join '/'
+        $repo = $segments[$segments.Count - 1]
     }
     else {
-        return $null
+        $owner = $segments[0]
+        $repo = $segments[1]
     }
-    if ($owner -notmatch '^[A-Za-z0-9-]+$' -or $repo -notmatch '^[A-Za-z0-9._-]+$') {
-        return $null
-    }
+    if ($repo -notmatch '^[A-Za-z0-9._-]+$' -or $repo -in @('.', '..')) { return $null }
     return [PSCustomObject]@{
         Owner = $owner
         Repo  = $repo
-        Url   = "https://github.com/$owner/$repo"
+        Url   = $value
     }
 }
 
@@ -184,13 +196,14 @@ function Read-GuiSettings {
         Repository        = ''
         Destination       = (Get-DefaultDestination)
         SkipGitMirror     = $false
+        Provider          = 'Auto'
         RetryCount        = 5
         RetryDelaySeconds = 3
     }
     try {
         if (Test-Path -LiteralPath $SettingsPath) {
             $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds') {
+            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider') {
                 if ($null -ne $saved.$name -and [string]$saved.$name -ne '') { $defaults.$name = $saved.$name }
             }
         }
@@ -266,7 +279,7 @@ $layout.Controls.Add($txtRepo, 1, 0)
 $layout.SetColumnSpan($txtRepo, 2)
 
 $lblRepoHint = New-Object System.Windows.Forms.Label
-$lblRepoHint.Text = 'URL de GitHub (https://github.com/dueño/repo) o dueño/repo'
+$lblRepoHint.Text = 'URL del repositorio en GitHub, GitLab, Codeberg o Gitea/Forgejo, o dueño/repo para GitHub'
 $lblRepoHint.AutoSize = $true
 $lblRepoHint.ForeColor = [System.Drawing.SystemColors]::GrayText
 $layout.Controls.Add($lblRepoHint, 1, 1)
@@ -303,7 +316,21 @@ $lblDelay.Margin = New-Object System.Windows.Forms.Padding(18, 8, 6, 3)
 $numDelay = New-Object System.Windows.Forms.NumericUpDown
 $numDelay.Minimum = 1; $numDelay.Maximum = 60; $numDelay.Width = 55
 $numDelay.Value = [Math]::Min(60, [Math]::Max(1, [int]$settings.RetryDelaySeconds))
-$options.Controls.AddRange(@($chkSkipMirror, $lblRetry, $numRetry, $lblDelay, $numDelay))
+$lblProvider = New-Label 'Plataforma:'
+$cmbProvider = New-Object System.Windows.Forms.ComboBox
+$cmbProvider.DropDownStyle = 'DropDownList'
+$cmbProvider.Width = 190
+$script:ProviderOptions = @(
+    [PSCustomObject]@{ Text = 'Automática (por la URL)'; Value = 'Auto' },
+    [PSCustomObject]@{ Text = 'GitHub'; Value = 'GitHub' },
+    [PSCustomObject]@{ Text = 'Gitea / Forgejo / Codeberg'; Value = 'Gitea' },
+    [PSCustomObject]@{ Text = 'GitLab'; Value = 'GitLab' }
+)
+foreach ($option in $script:ProviderOptions) { [void]$cmbProvider.Items.Add($option.Text) }
+$savedProvider = [array]::IndexOf(@($script:ProviderOptions | ForEach-Object { $_.Value }), [string]$settings.Provider)
+$cmbProvider.SelectedIndex = [Math]::Max(0, $savedProvider)
+$lblRetry.Margin = New-Object System.Windows.Forms.Padding(18, 8, 6, 3)
+$options.Controls.AddRange(@($lblProvider, $cmbProvider, $chkSkipMirror, $lblRetry, $numRetry, $lblDelay, $numDelay))
 $layout.Controls.Add($options, 1, 3)
 $layout.SetColumnSpan($options, 2)
 
@@ -371,16 +398,20 @@ function Set-Status([string]$Text, [System.Drawing.Color]$Color) {
 }
 
 function Set-Running([bool]$Running) {
-    foreach ($control in @($txtRepo, $txtDest, $btnBrowse, $chkSkipMirror, $numRetry, $numDelay, $btnBackup, $btnVerify)) {
+    foreach ($control in @($txtRepo, $txtDest, $btnBrowse, $cmbProvider, $chkSkipMirror, $numRetry, $numDelay, $btnBackup, $btnVerify)) {
         $control.Enabled = -not $Running
     }
     $btnCancel.Enabled = $Running
 }
 
+function Get-SelectedProvider {
+    return $script:ProviderOptions[[Math]::Max(0, $cmbProvider.SelectedIndex)].Value
+}
+
 function Get-ValidatedInput {
-    $repoInfo = Resolve-RepositoryInput -Text $txtRepo.Text
+    $repoInfo = Resolve-RepositoryInput -Text $txtRepo.Text -Provider (Get-SelectedProvider)
     if (-not $repoInfo) {
-        [System.Windows.Forms.MessageBox]::Show('Ingresá una URL de GitHub válida (https://github.com/dueño/repo) o dueño/repo.', 'GitHub Release Backup', 'OK', 'Warning') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show('Ingresá la URL del repositorio (por ejemplo https://github.com/dueño/repo, https://gitlab.com/grupo/proyecto o https://codeberg.org/dueño/repo) o dueño/repo para GitHub.', 'GitHub Release Backup', 'OK', 'Warning') | Out-Null
         $txtRepo.Focus() | Out-Null
         return $null
     }
@@ -406,6 +437,7 @@ function Start-Run([string]$Mode) {
         Repository        = $txtRepo.Text.Trim()
         Destination       = $inputValues.Destination
         SkipGitMirror     = $chkSkipMirror.Checked
+        Provider          = (Get-SelectedProvider)
         RetryCount        = [int]$numRetry.Value
         RetryDelaySeconds = [int]$numDelay.Value
     })
@@ -414,6 +446,8 @@ function Start-Run([string]$Mode) {
         Repository  = $inputValues.Repo.Url
         Destination = $inputValues.Destination
     }
+    $selectedProvider = Get-SelectedProvider
+    if ($selectedProvider -ne 'Auto') { $parameters.Provider = $selectedProvider }
     $switches = @()
     if ($Mode -eq 'Verify') {
         $switches += 'VerifyOnly'
@@ -505,6 +539,8 @@ $timer.Add_Tick({
     try {
         $result = Read-AvailableLines -Run $script:CurrentRun
         foreach ($line in $result.Lines) {
+            # La carpeta real del backup la informa el script ("Destino: ...").
+            if (-not $line.IsError -and $line.Text -match '\[INFO\] Destino: (.+)$') { $script:LastBackupFolder = $Matches[1].Trim() }
             if ($line.IsError) { Add-LogLine ('[stderr] ' + $line.Text) } else { Add-LogLine $line.Text }
         }
         if ($result.Finished) { Complete-Run }
@@ -550,8 +586,12 @@ $btnOpen.Add_Click({
     $destination = $txtDest.Text.Trim()
     if (-not $destination) { return }
     $target = $destination
-    $repoInfo = Resolve-RepositoryInput -Text $txtRepo.Text
-    if ($repoInfo) {
+    $repoInfo = Resolve-RepositoryInput -Text $txtRepo.Text -Provider (Get-SelectedProvider)
+    if ($script:LastBackupFolder -and (Test-Path -LiteralPath $script:LastBackupFolder) -and
+        $script:LastBackupFolder.StartsWith($destination, [StringComparison]::OrdinalIgnoreCase)) {
+        $target = $script:LastBackupFolder
+    }
+    elseif ($repoInfo) {
         $repoFolder = Join-Path $destination $repoInfo.Repo
         if (Test-Path -LiteralPath $repoFolder) { $target = $repoFolder }
     }
@@ -578,6 +618,7 @@ $form.Add_FormClosing({
 
 $script:Cancelled = $false
 $script:LastLogFilePath = $null
+$script:LastBackupFolder = $null
 [void]$form.ShowDialog()
 $timer.Dispose()
 $form.Dispose()

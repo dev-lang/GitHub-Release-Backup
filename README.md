@@ -2,19 +2,37 @@
 
 **Preserve GitHub releases before they disappear.**
 
-A PowerShell utility to back up GitHub releases, downloadable assets, source archives, release metadata, and Git history.
+A PowerShell utility to back up releases, downloadable assets, source archives, release metadata, and Git history from GitHub, GitLab, Codeberg and Gitea/Forgejo.
+
+## Supported platforms
+
+| Platform | Detected automatically | Repository URL |
+|---|---|---|
+| GitHub (github.com) | Yes | `https://github.com/owner/repo` |
+| GitLab (gitlab.com or self-hosted) | gitlab.com: yes; self-hosted: by probing its API | `https://gitlab.com/group/subgroup/project` |
+| Codeberg, Gitea, Forgejo (codeberg.org, gitea.com or self-hosted) | codeberg.org and gitea.com: yes; self-hosted: by probing its API | `https://codeberg.org/owner/repo` |
+
+For a self-hosted server, the script first tries the Gitea/Forgejo API (`/api/v1/version`) and then the GitLab API. If neither answers, pass `-Provider Gitea` or `-Provider GitLab`. If the server lives under a sub-path (for example `https://example.com/git/`), also pass `-ServerUrl "https://example.com/git"`.
+
+The platform you choose must match the URL's host: for example, a `gitlab.com` URL with `-Provider Gitea` is rejected. In the graphical interface, servers under a sub-path need the command line (`-ServerUrl`).
+
+`-VerifyOnly` never contacts the server. For a self-hosted server with a URL of more than two parts (GitLab subgroups, or a Gitea URL such as `.../owner/repo/releases`), it uses the backup folder that already exists; if it cannot tell, choose the platform explicitly.
+
+Before updating an existing backup, the script checks that the folder and the Git mirror belong to the same repository and platform; if not, it stops and asks for another destination. `backup-report.json` records `Provider` and `Server`.
+
+Platform-specific code lives in `BackupProviders.ps1`; downloads, verification, the manifest, the Git mirror and the bundle work the same for every platform.
 
 ## Features
 
-- Discovers all releases through the GitHub REST API, including paginated results.
-- Downloads release assets and GitHub-generated source ZIP/TAR.GZ archives.
+- Discovers all releases through the platform's REST API, including paginated results.
+- Downloads release assets and the platform-generated source archives (ZIP and TAR.GZ; GitLab also offers TAR.BZ2 and TAR).
 - Stores release metadata as JSON.
 - Creates or updates a Git mirror (optional; requires Git).
 - Packs the full Git history (branches and tags) into a portable `.bundle`, verified with `git bundle verify` and a test restore before it replaces the previous one.
 - Retries transient API and download failures with exponential backoff.
 - Downloads to temporary `.partial` files and promotes them only after validation.
 - Preserves completed, verified files when a backup is run again.
-- Compares release assets against GitHub's SHA256 digest when GitHub provides one.
+- Compares release assets against the platform's SHA256 digest when it provides one (GitHub does; GitLab and Gitea/Forgejo do not, so those files are checked against the previous manifest).
 - Generates a SHA256 manifest and a JSON execution report.
 - Provides a local verification mode to detect missing or modified backup files.
 
@@ -24,15 +42,16 @@ A PowerShell utility to back up GitHub releases, downloadable assets, source arc
 - Windows PowerShell 5.1 or PowerShell 7+.
 - Internet connection.
 - Git for Windows (optional; required for the Git mirror and the Git bundle).
-- `New-GitBundle.ps1` in the same folder as `Backup-GitHub.ps1`.
+- `BackupProviders.ps1` and `New-GitBundle.ps1` in the same folder as `Backup-GitHub.ps1`.
 
-Public repositories can be backed up without a GitHub account or token. GitHub API rate limits still apply.
+Public repositories can be backed up without an account or token. Each platform's API rate limits still apply.
 
 ## Graphical interface
 
 Double-click `Backup-GitHub-GUI.cmd` (or run `Backup-GitHub-GUI.ps1`) to open a window where you can:
 
-- Enter a repository as a GitHub URL or `owner/repo`.
+- Enter a repository URL from any supported platform, or `owner/repo` for GitHub.
+- Choose the platform, or leave it on automatic detection.
 - Choose the destination folder.
 - Set the Git mirror/bundle and retry options.
 - Run a backup or verify an existing one, and follow the live output.
@@ -48,7 +67,23 @@ The interface runs `Backup-GitHub.ps1` in a separate PowerShell process, so it d
 .\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World"
 ```
 
-### Back up using owner and repository name
+### Back up from GitLab or Codeberg
+
+```powershell
+.\Backup-GitHub.ps1 -Repository "https://gitlab.com/group/subgroup/project"
+.\Backup-GitHub.ps1 -Repository "https://codeberg.org/owner/repo"
+```
+
+### Back up from a self-hosted server
+
+```powershell
+.\Backup-GitHub.ps1 -Repository "https://git.example.com/team/app" -Provider Gitea
+.\Backup-GitHub.ps1 -Repository "https://example.com/gitlab/group/project" -Provider GitLab -ServerUrl "https://example.com/gitlab"
+```
+
+`-Provider` accepts `Auto` (default), `GitHub`, `Gitea` (also for Forgejo and Codeberg) and `GitLab`.
+
+### Back up using owner and repository name (GitHub)
 
 ```powershell
 .\Backup-GitHub.ps1 -Owner "octocat" -Repo "Hello-World"
@@ -74,7 +109,7 @@ The interface runs `Backup-GitHub.ps1` in a separate PowerShell process, so it d
 .\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -RetryCount 7 -RetryDelaySeconds 5
 ```
 
-The retry delay grows exponentially and honors GitHub's `Retry-After` / rate-limit reset headers when available.
+The retry delay grows exponentially and honors the platform's `Retry-After` / rate-limit reset headers when available.
 
 ### Verify an existing backup
 
@@ -82,7 +117,7 @@ The retry delay grows exponentially and honors GitHub's `Retry-After` / rate-lim
 .\Backup-GitHub.ps1 -Owner "octocat" -Repo "Hello-World" -Destination "D:\GitHub-Backups" -VerifyOnly
 ```
 
-`-VerifyOnly` checks the files against `SHA256-MANIFEST.csv` without downloading anything or contacting GitHub. Exit code `0` means all listed files passed; exit code `2` means the manifest is missing or one or more files failed verification.
+`-VerifyOnly` checks the files against `SHA256-MANIFEST.csv` without downloading anything or contacting the platform. Exit code `0` means all listed files passed; exit code `2` means the manifest is missing or one or more files failed verification.
 
 When the backup contains a Git bundle, `-VerifyOnly` also runs `git bundle verify`, restores the bundle into a temporary repository and checks it with `git fsck` (requires Git; if the backup has a bundle and Git is not installed, verification fails with exit code `2`). `git bundle verify` alone only checks the bundle header and references, not the packed data.
 
@@ -117,11 +152,14 @@ GitHub-Backups/
 
 The Git mirror is stored alongside the repository backup as `Hello-World-git-mirror.git`.
 
+The backup folder is named after the repository (the project, for GitLab). Two repositories with the same name on different owners or platforms would share a folder, so give each one its own `-Destination`.
+
 ## Integrity and recovery notes
 
 - GitHub's REST API may provide a `sha256:` digest for release assets. When present, the script compares the downloaded file with that digest before accepting it.
 - GitHub does not provide the same remote digest for generated source ZIP/TAR.GZ archives. Their local SHA256 is recorded in the manifest and used to validate subsequent local copies.
-- The manifest distinguishes GitHub-verified asset hashes from local-only hashes.
+- The manifest distinguishes platform-verified asset hashes from local-only hashes.
+- GitLab release links can point to any website and GitLab does not report their size; they are downloaded as published, without size or remote digest validation.
 - Downloads are written to `.partial` files. A failed or interrupted transfer is not promoted to the final filename. Run the script again to retry failed items; already completed and verified files are retained.
 - Recovery is file-level, not byte-range resume: an interrupted `.partial` download is restarted on the next run.
 - `-VerifyOnly` verifies the local backup against its saved manifest. It does not prove that a source archive still matches a remote tag that may have moved.
@@ -129,7 +167,7 @@ The Git mirror is stored alongside the repository backup as `Hello-World-git-mir
 - The bundle's SHA256 is recorded in `SHA256-MANIFEST.csv` and in `metadata/git-bundle-report.json`.
 - A repository without Git history is reported as `SKIPPED_EMPTY` and is not treated as an error. A failed bundle step is reported as `FAILED` in `git-bundle-report.json` and counts as a backup error.
 - If a bundle recorded in the manifest goes missing, the next backup reports it as an error and `-VerifyOnly` keeps flagging it.
-- The bundle includes every reference of the GitHub mirror, including `refs/pull/*` (pull request heads).
+- The bundle includes every reference of the mirror, including pull/merge request heads (`refs/pull/*` on GitHub and Gitea, `refs/merge-requests/*` on GitLab).
 - The test restore and `-VerifyOnly` create a temporary repository next to the bundle, so the backup drive needs free space roughly equal to the bundle size.
 - SHA256 detects accidental changes or corruption; it is not a publisher signature and does not prove that software is trustworthy.
 
@@ -140,7 +178,8 @@ The Git mirror is stored alongside the repository backup as `Hello-World-git-mir
 - [x] Local backup verification mode.
 - [x] Detailed execution logs and JSON reports.
 - [x] Git bundle generation and verification.
-- [ ] Private repository support using GitHub Personal Access Tokens.
+- [x] GitLab, Codeberg and Gitea/Forgejo support, with automatic platform detection.
+- [ ] Private repository support using access tokens.
 - [ ] Git LFS and Wiki backup.
 - [ ] Bulk backup of multiple repositories.
 - [ ] Optional GitHub Actions integration.
