@@ -8,6 +8,10 @@ param(
     [string]$ServerUrl,
     [switch]$SkipGitMirror,
     [switch]$VerifyOnly,
+    # Archivo .txt (una URL por línea) o .csv (columnas Repository, Provider, ServerUrl).
+    [string]$RepositoryList,
+    # Crea una carpeta nueva DDMMYYYYHHMMSSmmm dentro del destino para esta copia.
+    [switch]$Snapshot,
     [ValidateRange(1, 10)][int]$RetryCount = 5,
     [ValidateRange(1, 60)][int]$RetryDelaySeconds = 3
 )
@@ -27,7 +31,7 @@ function Write-Log {
     )
 
     $line = "{0} [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
-    Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
+    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 }
 
     switch ($Level) {
         'ERROR'   { Write-Host $line -ForegroundColor Red }
@@ -282,6 +286,155 @@ function Invoke-VerifiedDownload {
     }
 }
 
+function Read-RepositoryList {
+    # TXT: una URL por línea; se ignoran líneas vacías y las que empiezan con #.
+    # CSV: columna Repository (o Url) y, opcionales, Provider y ServerUrl.
+    param([Parameter(Mandatory=$true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "No se encontró la lista de repositorios: $Path" }
+    $entries = @()
+    if ([IO.Path]::GetExtension($Path) -eq '.csv') {
+        # Excel en español guarda los CSV separados por punto y coma.
+        $header = [string](Get-Content -LiteralPath $Path -Encoding UTF8 -TotalCount 1)
+        $delimiter = if ($header.Contains(';') -and -not $header.Contains(',')) { ';' } else { ',' }
+        $rows = @(Import-Csv -LiteralPath $Path -Encoding UTF8 -Delimiter $delimiter)
+        foreach ($row in $rows) {
+            $url = if ($row.PSObject.Properties['Repository']) { $row.Repository } elseif ($row.PSObject.Properties['Url']) { $row.Url } else { $null }
+            if (-not $url -or ([string]$url).Trim().StartsWith('#')) { continue }
+            $providerValue = if ($row.PSObject.Properties['Provider'] -and $row.Provider) { ([string]$row.Provider).Trim() } else { $null }
+            if ($providerValue -and $providerValue -notin @('Auto', 'GitHub', 'Gitea', 'GitLab')) { throw "Plataforma no válida en la lista para ${url}: $providerValue" }
+            $serverValue = if ($row.PSObject.Properties['ServerUrl'] -and $row.ServerUrl) { ([string]$row.ServerUrl).Trim() } else { $null }
+            $entries += [PSCustomObject]@{ Repository = ([string]$url).Trim(); Provider = $providerValue; ServerUrl = $serverValue }
+        }
+    }
+    else {
+        foreach ($line in @(Get-Content -LiteralPath $Path -Encoding UTF8)) {
+            $value = ([string]$line).Trim()
+            if (-not $value -or $value.StartsWith('#')) { continue }
+            $entries += [PSCustomObject]@{ Repository = $value; Provider = $null; ServerUrl = $null }
+        }
+    }
+
+    # Sin repetidos (misma URL, sin importar mayúsculas ni la barra final).
+    $seen = @{}
+    $unique = @()
+    foreach ($entry in $entries) {
+        $key = $entry.Repository.TrimEnd('/').ToLowerInvariant() -replace '\.git$', ''
+        if ($seen.ContainsKey($key)) { Write-Log -Level WARN -Message "Repositorio repetido en la lista, se omite: $($entry.Repository)"; continue }
+        $seen[$key] = $true
+        $unique += $entry
+    }
+    # Sin coma: el llamador envuelve con @().
+    return $unique
+}
+
+# -----------------------------------------------------------------------------
+# 0. COPIA NUEVA (-Snapshot) Y LISTA DE REPOSITORIOS (-RepositoryList)
+# -----------------------------------------------------------------------------
+# Absolute, normalized path: git resolves relative paths against its own -C
+# directory, and the manifest derives relative names from $BaseDir.
+$Destination = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination))
+
+if ($Snapshot) {
+    if ($VerifyOnly) {
+        throw '-Snapshot no se puede usar con -VerifyOnly. Para verificar una copia, indicá su carpeta en -Destination.'
+    }
+    # Una carpeta por copia: un force push posterior en el repositorio no toca
+    # las copias anteriores. Formato pedido: día, mes, año, hora, minutos,
+    # segundos y milisegundos (DDMMYYYYHHMMSSmmm).
+    $Destination = Join-Path $Destination (Get-Date -Format 'ddMMyyyyHHmmssfff')
+    if (Test-Path -LiteralPath $Destination) { throw "La carpeta de la copia ya existe: $Destination" }
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    Write-Log -Message "Carpeta de esta copia: $Destination"
+}
+
+if ($RepositoryList) {
+    if ($Repository -or $Owner -or $Repo) {
+        throw 'Usá -RepositoryList o un repositorio (-Repository / -Owner y -Repo), no los dos.'
+    }
+    $listPath = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RepositoryList))
+    $entries = @(Read-RepositoryList -Path $listPath)
+    if ($entries.Count -eq 0) { throw "La lista no tiene repositorios: $listPath" }
+
+    $listStarted = Get-Date
+    $listReportDir = Join-Path $Destination 'list-reports'
+    New-Item -ItemType Directory -Force -Path $listReportDir | Out-Null
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $script:LogFile = Join-Path $listReportDir ("list_{0}_{1}.log" -f $stamp, $(if ($VerifyOnly) { 'verify' } else { 'backup' }))
+    Write-Log -Message ("Lista: {0} ({1} repositorios). Destino: {2}" -f $listPath, $entries.Count, $Destination)
+
+    $listResults = @()
+    $i = 0
+    foreach ($entry in $entries) {
+        $i++
+        Write-Log -Message ("===== [{0}/{1}] {2} =====" -f $i, $entries.Count, $entry.Repository)
+        $childArgs = @{
+            Repository = $entry.Repository
+            Destination = $Destination
+            RetryCount = $RetryCount
+            RetryDelaySeconds = $RetryDelaySeconds
+        }
+        $entryProvider = if ($entry.Provider) { $entry.Provider } else { $Provider }
+        if ($entryProvider -and $entryProvider -ne 'Auto') { $childArgs.Provider = $entryProvider }
+        $entryServer = if ($entry.ServerUrl) { $entry.ServerUrl } else { $ServerUrl }
+        if ($entryServer) { $childArgs.ServerUrl = $entryServer }
+        if ($SkipGitMirror) { $childArgs.SkipGitMirror = $true }
+        if ($VerifyOnly) { $childArgs.VerifyOnly = $true }
+
+        $entryStarted = Get-Date
+        $message = ''
+        $global:LASTEXITCODE = $null
+        try {
+            # Cada repositorio corre con el mismo script, aislado: si uno falla, sigue el siguiente.
+            & $PSCommandPath @childArgs
+            $code = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+        }
+        catch {
+            $code = 1
+            $message = $_.Exception.Message
+            Write-Log -Level ERROR -Message ("{0}: {1}" -f $entry.Repository, $message)
+        }
+        $status = switch ($code) { 0 { 'OK' } 2 { 'VERIFY_FAILED' } default { 'FAILED' } }
+        $listResults += [PSCustomObject]@{
+            Repository = $entry.Repository
+            Provider = $entryProvider
+            ExitCode = $code
+            Status = $status
+            Message = $message
+            StartedAt = $entryStarted.ToString('o')
+            FinishedAt = (Get-Date).ToString('o')
+        }
+    }
+
+    $failed = @($listResults | Where-Object { $_.Status -eq 'FAILED' })
+    $verifyFailed = @($listResults | Where-Object { $_.Status -eq 'VERIFY_FAILED' })
+    $listExit = if ($failed.Count -gt 0) { 1 } elseif ($verifyFailed.Count -gt 0) { 2 } else { 0 }
+
+    $listReport = [PSCustomObject]@{
+        List = $listPath
+        Destination = $Destination
+        Mode = $(if ($VerifyOnly) { 'VerifyOnly' } else { 'Backup' })
+        StartedAt = $listStarted.ToString('o')
+        FinishedAt = (Get-Date).ToString('o')
+        Total = $listResults.Count
+        Ok = @($listResults | Where-Object { $_.Status -eq 'OK' }).Count
+        Failed = $failed.Count
+        VerifyFailed = $verifyFailed.Count
+        ExitCode = $listExit
+        Repositories = $listResults
+    }
+    $listReportPath = Join-Path $listReportDir ("list_{0}.json" -f $stamp)
+    $listReport | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $listReportPath -Encoding UTF8
+
+    Write-Log -Message '===== Resumen de la lista ====='
+    foreach ($result in $listResults) {
+        $level = switch ($result.Status) { 'OK' { 'SUCCESS' } default { 'ERROR' } }
+        Write-Log -Level $level -Message ("{0}  {1} (código {2})" -f $result.Status.PadRight(13), $result.Repository, $result.ExitCode)
+    }
+    Write-Log -Message ("Total: {0}; correctos: {1}; con errores: {2}; verificación con errores: {3}. Reporte: {4}" -f $listReport.Total, $listReport.Ok, $listReport.Failed, $listReport.VerifyFailed, $listReportPath)
+    exit $listExit
+}
+
 # -----------------------------------------------------------------------------
 # 1. IDENTIFICAR REPOSITORIO Y PREPARAR CARPETAS
 # -----------------------------------------------------------------------------
@@ -290,10 +443,6 @@ if (-not (Test-Path -LiteralPath $ProvidersScript -PathType Leaf)) {
     throw "No se encontró BackupProviders.ps1 junto al script: $ProvidersScript"
 }
 . $ProvidersScript
-
-# Absolute, normalized path: git resolves relative paths against its own -C
-# directory, and the manifest derives relative names from $BaseDir.
-$Destination = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination))
 
 # -VerifyOnly trabaja sin red: no consulta la plataforma para detectarla.
 $script:Source = Resolve-BackupSource -Repository $Repository -Owner $Owner -Repo $Repo -Provider $Provider -ServerUrl $ServerUrl -Offline:$VerifyOnly -BackupRoot $Destination

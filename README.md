@@ -35,6 +35,8 @@ Platform-specific code lives in `BackupProviders.ps1`; downloads, verification, 
 - Compares release assets against the platform's SHA256 digest when it provides one (GitHub does; GitLab and Gitea/Forgejo do not, so those files are checked against the previous manifest).
 - Generates a SHA256 manifest and a JSON execution report.
 - Provides a local verification mode to detect missing or modified backup files.
+- Backs up a list of repositories (TXT or CSV) in one run, continuing when one fails, with a global report.
+- Optionally writes each run to a new time-stamped folder, so a later force push cannot overwrite an earlier copy.
 
 ## Requirements
 
@@ -50,10 +52,10 @@ Public repositories can be backed up without an account or token. Each platform'
 
 Double-click `Backup-GitHub-GUI.cmd` (or run `Backup-GitHub-GUI.ps1`) to open a window where you can:
 
-- Enter a repository URL from any supported platform, or `owner/repo` for GitHub.
+- Enter a repository URL from any supported platform (or `owner/repo` for GitHub), paste several URLs one per line, or pick a list of repositories (`.txt` or `.csv`). Pasted URLs are checked before starting and run as a list; they are saved to `%APPDATA%\GitHub-Release-Backup\listas-pegadas` so the list report can point to them.
 - Choose the platform, or leave it on automatic detection.
 - Choose the destination folder.
-- Set the Git mirror/bundle and retry options.
+- Set the Git mirror/bundle, new time-stamped copy and retry options.
 - Run a backup or verify an existing one, and follow the live output.
 - Cancel a running backup and open the backup folder.
 
@@ -82,6 +84,47 @@ The interface runs `Backup-GitHub.ps1` in a separate PowerShell process, so it d
 ```
 
 `-Provider` accepts `Auto` (default), `GitHub`, `Gitea` (also for Forgejo and Codeberg) and `GitLab`.
+
+### Back up a list of repositories
+
+```powershell
+.\Backup-GitHub.ps1 -RepositoryList "D:\Lists\repos.txt"
+```
+
+A `.txt` list has one repository URL per line; empty lines and lines starting with `#` are ignored:
+
+```text
+# My backups
+https://github.com/octocat/Hello-World
+https://gitlab.com/group/subgroup/project
+https://codeberg.org/owner/repo
+```
+
+A `.csv` list (comma- or semicolon-separated, as Excel saves it) can also set the platform and server per repository (`Provider` and `ServerUrl` are optional):
+
+```text
+Repository,Provider,ServerUrl
+https://git.example.com/team/app,Gitea,
+https://example.com/gitlab/group/project,GitLab,https://example.com/gitlab
+```
+
+Each repository is backed up in turn with the same options (`-Destination`, `-SkipGitMirror`, `-Snapshot`, retries); if one fails, the rest continue. Repeated URLs are skipped. A summary and `list-reports\list_YYYYMMDD_HHMMSS.json` are written in the destination, and the exit code is `1` if any repository failed, `2` if any verification failed, otherwise `0`. `-VerifyOnly` works with lists too. Repositories with the same name must go to different destinations (see Backup layout).
+
+### Keep every copy: new time-stamped folder
+
+```powershell
+.\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -Snapshot
+```
+
+`-Snapshot` creates a new folder named `DDMMYYYYHHMMSSmmm` (day, month, year, hours, minutes, seconds and milliseconds, for example `26122026144308111`) inside `-Destination` and puts the whole backup there, including a new Git mirror and bundle. Earlier copies are never touched, so if someone later force-pushes or deletes history, the older copy still has it. Each snapshot downloads everything again and uses its own disk space. With `-RepositoryList`, the whole list goes into the same snapshot folder. To verify a snapshot, pass its folder as `-Destination` with `-VerifyOnly`.
+
+### Run from cmd or a shortcut
+
+`Backup-GitHub.cmd` runs the script with the same parameters, without opening the `.ps1` file:
+
+```text
+Backup-GitHub.cmd -RepositoryList "D:\Lists\repos.txt" -Snapshot
+```
 
 ### Back up using owner and repository name (GitHub)
 
@@ -181,7 +224,8 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 - [x] GitLab, Codeberg and Gitea/Forgejo support, with automatic platform detection.
 - [ ] Private repository support using access tokens.
 - [ ] Git LFS and Wiki backup.
-- [ ] Bulk backup of multiple repositories.
+- [x] Bulk backup of multiple repositories from TXT or CSV lists, with a global report.
+- [x] Optional time-stamped copies that keep earlier backups untouched.
 - [ ] Optional GitHub Actions integration.
 
 ## License

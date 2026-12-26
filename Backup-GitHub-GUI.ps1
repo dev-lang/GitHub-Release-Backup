@@ -197,13 +197,15 @@ function Read-GuiSettings {
         Destination       = (Get-DefaultDestination)
         SkipGitMirror     = $false
         Provider          = 'Auto'
+        RepositoryList    = ''
+        Snapshot          = $false
         RetryCount        = 5
         RetryDelaySeconds = 3
     }
     try {
         if (Test-Path -LiteralPath $SettingsPath) {
             $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider') {
+            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider', 'RepositoryList', 'Snapshot') {
                 if ($null -ne $saved.$name -and [string]$saved.$name -ne '') { $defaults.$name = $saved.$name }
             }
         }
@@ -244,18 +246,18 @@ $form.Text = 'GitHub Release Backup'
 $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
-$form.ClientSize = New-Object System.Drawing.Size(760, 560)
+$form.ClientSize = New-Object System.Drawing.Size(800, 600)
 $form.MinimumSize = New-Object System.Drawing.Size(640, 480)
 
 $layout = New-Object System.Windows.Forms.TableLayoutPanel
 $layout.Dock = 'Fill'
 $layout.Padding = New-Object System.Windows.Forms.Padding(10)
 $layout.ColumnCount = 3
-$layout.RowCount = 7
+$layout.RowCount = 8
 [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('AutoSize')))
 [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', 100)))
 [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('AutoSize')))
-for ($i = 0; $i -lt 5; $i++) { [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize'))) }
+for ($i = 0; $i -lt 6; $i++) { [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize'))) }
 [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Percent', 100)))
 [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
 $form.Controls.Add($layout)
@@ -270,34 +272,63 @@ function New-Label([string]$Text) {
 }
 
 # Fila 0: repositorio
-$layout.Controls.Add((New-Label 'Repositorio:'), 0, 0)
+$lblRepo = New-Label 'Repositorios:'
+$lblRepo.Anchor = 'Left, Top'
+$layout.Controls.Add($lblRepo, 0, 0)
 $txtRepo = New-Object System.Windows.Forms.TextBox
-$txtRepo.Dock = 'Fill'
+# Varias líneas: se puede pegar una lista de URLs, una por línea.
+$txtRepo.Multiline = $true
+$txtRepo.AcceptsReturn = $true
+$txtRepo.ScrollBars = 'Vertical'
+$txtRepo.WordWrap = $false
+$txtRepo.Height = 80
+# Anclado a los costados (no Dock Fill) para que la fila tome la altura del campo.
+$txtRepo.Anchor = 'Left, Right'
 $txtRepo.Margin = New-Object System.Windows.Forms.Padding(3, 5, 3, 3)
 $txtRepo.Text = [string]$settings.Repository
 $layout.Controls.Add($txtRepo, 1, 0)
 $layout.SetColumnSpan($txtRepo, 2)
 
 $lblRepoHint = New-Object System.Windows.Forms.Label
-$lblRepoHint.Text = 'URL del repositorio en GitHub, GitLab, Codeberg o Gitea/Forgejo, o dueño/repo para GitHub'
+$lblRepoHint.Text = 'Una URL por línea (GitHub, GitLab, Codeberg, Gitea/Forgejo) o dueño/repo para GitHub; podés pegar varias. Si elegís un archivo de lista (.txt o .csv), se usa el archivo.'
 $lblRepoHint.AutoSize = $true
 $lblRepoHint.ForeColor = [System.Drawing.SystemColors]::GrayText
 $layout.Controls.Add($lblRepoHint, 1, 1)
 $layout.SetColumnSpan($lblRepoHint, 2)
 
-# Fila 2: destino
-$layout.Controls.Add((New-Label 'Carpeta de destino:'), 0, 2)
+# Fila 2: lista de repositorios (opcional; reemplaza al repositorio único)
+$layout.Controls.Add((New-Label 'Lista de repositorios:'), 0, 2)
+$txtList = New-Object System.Windows.Forms.TextBox
+$txtList.Dock = 'Fill'
+$txtList.Margin = New-Object System.Windows.Forms.Padding(3, 5, 3, 3)
+$txtList.Text = [string]$settings.RepositoryList
+$layout.Controls.Add($txtList, 1, 2)
+$listButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+$listButtons.AutoSize = $true
+$listButtons.WrapContents = $false
+$listButtons.Margin = New-Object System.Windows.Forms.Padding(0)
+$btnList = New-Object System.Windows.Forms.Button
+$btnList.Text = 'Elegir...'
+$btnList.AutoSize = $true
+$btnListClear = New-Object System.Windows.Forms.Button
+$btnListClear.Text = 'Quitar'
+$btnListClear.AutoSize = $true
+$listButtons.Controls.AddRange(@($btnList, $btnListClear))
+$layout.Controls.Add($listButtons, 2, 2)
+
+# Fila 3: destino
+$layout.Controls.Add((New-Label 'Carpeta de destino:'), 0, 3)
 $txtDest = New-Object System.Windows.Forms.TextBox
 $txtDest.Dock = 'Fill'
 $txtDest.Margin = New-Object System.Windows.Forms.Padding(3, 5, 3, 3)
 $txtDest.Text = [string]$settings.Destination
-$layout.Controls.Add($txtDest, 1, 2)
+$layout.Controls.Add($txtDest, 1, 3)
 $btnBrowse = New-Object System.Windows.Forms.Button
 $btnBrowse.Text = 'Elegir...'
 $btnBrowse.AutoSize = $true
-$layout.Controls.Add($btnBrowse, 2, 2)
+$layout.Controls.Add($btnBrowse, 2, 3)
 
-# Fila 3: opciones
+# Fila 4: opciones
 $options = New-Object System.Windows.Forms.FlowLayoutPanel
 $options.AutoSize = $true
 $options.WrapContents = $true
@@ -307,6 +338,11 @@ $chkSkipMirror.Text = 'Omitir Git mirror y bundle'
 $chkSkipMirror.AutoSize = $true
 $chkSkipMirror.Checked = [bool]$settings.SkipGitMirror
 $chkSkipMirror.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
+$chkSnapshot = New-Object System.Windows.Forms.CheckBox
+$chkSnapshot.Text = 'Copia nueva en carpeta con fecha y hora'
+$chkSnapshot.AutoSize = $true
+$chkSnapshot.Checked = [bool]$settings.Snapshot
+$chkSnapshot.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
 $lblRetry = New-Label 'Reintentos:'
 $numRetry = New-Object System.Windows.Forms.NumericUpDown
 $numRetry.Minimum = 1; $numRetry.Maximum = 10; $numRetry.Width = 55
@@ -330,11 +366,11 @@ foreach ($option in $script:ProviderOptions) { [void]$cmbProvider.Items.Add($opt
 $savedProvider = [array]::IndexOf(@($script:ProviderOptions | ForEach-Object { $_.Value }), [string]$settings.Provider)
 $cmbProvider.SelectedIndex = [Math]::Max(0, $savedProvider)
 $lblRetry.Margin = New-Object System.Windows.Forms.Padding(18, 8, 6, 3)
-$options.Controls.AddRange(@($lblProvider, $cmbProvider, $chkSkipMirror, $lblRetry, $numRetry, $lblDelay, $numDelay))
-$layout.Controls.Add($options, 1, 3)
+$options.Controls.AddRange(@($lblProvider, $cmbProvider, $chkSkipMirror, $chkSnapshot, $lblRetry, $numRetry, $lblDelay, $numDelay))
+$layout.Controls.Add($options, 1, 4)
 $layout.SetColumnSpan($options, 2)
 
-# Fila 4: botones
+# Fila 5: botones
 $buttons = New-Object System.Windows.Forms.FlowLayoutPanel
 $buttons.AutoSize = $true
 $buttons.Dock = 'Fill'
@@ -356,10 +392,10 @@ $btnOpenLog.Text = 'Abrir registro (.log)'
 $btnOpenLog.AutoSize = $true
 $btnOpenLog.Enabled = $false
 $buttons.Controls.AddRange(@($btnBackup, $btnVerify, $btnCancel, $btnOpen, $btnOpenLog))
-$layout.Controls.Add($buttons, 0, 4)
+$layout.Controls.Add($buttons, 0, 5)
 $layout.SetColumnSpan($buttons, 3)
 
-# Fila 5: registro
+# Fila 6: registro
 $txtLog = New-Object System.Windows.Forms.TextBox
 $txtLog.Multiline = $true
 $txtLog.ReadOnly = $true
@@ -368,15 +404,15 @@ $txtLog.WordWrap = $false
 $txtLog.Dock = 'Fill'
 $txtLog.Font = New-Object System.Drawing.Font('Consolas', 9)
 $txtLog.BackColor = [System.Drawing.SystemColors]::Window
-$layout.Controls.Add($txtLog, 0, 5)
+$layout.Controls.Add($txtLog, 0, 6)
 $layout.SetColumnSpan($txtLog, 3)
 
-# Fila 6: estado
+# Fila 7: estado
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.AutoSize = $true
 $lblStatus.Text = 'Listo.'
 $lblStatus.Margin = New-Object System.Windows.Forms.Padding(3, 6, 3, 3)
-$layout.Controls.Add($lblStatus, 0, 6)
+$layout.Controls.Add($lblStatus, 0, 7)
 $layout.SetColumnSpan($lblStatus, 3)
 
 $form.AcceptButton = $btnBackup
@@ -398,7 +434,7 @@ function Set-Status([string]$Text, [System.Drawing.Color]$Color) {
 }
 
 function Set-Running([bool]$Running) {
-    foreach ($control in @($txtRepo, $txtDest, $btnBrowse, $cmbProvider, $chkSkipMirror, $numRetry, $numDelay, $btnBackup, $btnVerify)) {
+    foreach ($control in @($txtRepo, $txtList, $btnList, $btnListClear, $txtDest, $btnBrowse, $cmbProvider, $chkSkipMirror, $chkSnapshot, $numRetry, $numDelay, $btnBackup, $btnVerify)) {
         $control.Enabled = -not $Running
     }
     $btnCancel.Enabled = $Running
@@ -408,9 +444,53 @@ function Get-SelectedProvider {
     return $script:ProviderOptions[[Math]::Max(0, $cmbProvider.SelectedIndex)].Value
 }
 
+function Get-PastedRepositories {
+    # Líneas del campo Repositorios, sin vacías ni comentarios (#).
+    return @(([string]$txtRepo.Text) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+}
+
+function New-PastedListFile {
+    # Guarda la lista pegada como .txt para pasarla al script con -RepositoryList.
+    param([string[]]$Urls)
+    $dir = Join-Path $SettingsDir 'listas-pegadas'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $path = Join-Path $dir ('lista-pegada_{0}.txt' -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    [IO.File]::WriteAllLines($path, $Urls, (New-Object System.Text.UTF8Encoding($false)))
+    return $path
+}
+
 function Get-ValidatedInput {
-    $repoInfo = Resolve-RepositoryInput -Text $txtRepo.Text -Provider (Get-SelectedProvider)
-    if (-not $repoInfo) {
+    $listPath = $txtList.Text.Trim()
+    $repoInfo = $null
+    $pastedCount = 0
+    $pasted = @(Get-PastedRepositories)
+    if (-not $listPath -and $pasted.Count -gt 1) {
+        # Varias URLs pegadas: se validan todas antes de empezar.
+        $invalid = @($pasted | Where-Object { -not (Resolve-RepositoryInput -Text $_ -Provider (Get-SelectedProvider)) })
+        if ($invalid.Count -gt 0) {
+            [System.Windows.Forms.MessageBox]::Show(("Estas líneas no son URLs de repositorio válidas:`n`n{0}" -f (($invalid | Select-Object -First 10) -join "`n")), 'GitHub Release Backup', 'OK', 'Warning') | Out-Null
+            $txtRepo.Focus() | Out-Null
+            return $null
+        }
+        try { $listPath = New-PastedListFile -Urls $pasted }
+        catch {
+            [System.Windows.Forms.MessageBox]::Show("No se pudo guardar la lista pegada: $($_.Exception.Message)", 'GitHub Release Backup', 'OK', 'Error') | Out-Null
+            return $null
+        }
+        $pastedCount = $pasted.Count
+    }
+    elseif ($listPath) {
+        if (-not (Test-Path -LiteralPath $listPath -PathType Leaf)) {
+            [System.Windows.Forms.MessageBox]::Show("No se encontró la lista de repositorios:`n$listPath", 'GitHub Release Backup', 'OK', 'Warning') | Out-Null
+            return $null
+        }
+        $listPath = [IO.Path]::GetFullPath($listPath)
+    }
+    else {
+        $firstLine = if ($pasted.Count -gt 0) { $pasted[0] } else { '' }
+        $repoInfo = Resolve-RepositoryInput -Text $firstLine -Provider (Get-SelectedProvider)
+    }
+    if (-not $listPath -and -not $repoInfo) {
         [System.Windows.Forms.MessageBox]::Show('Ingresá la URL del repositorio (por ejemplo https://github.com/dueño/repo, https://gitlab.com/grupo/proyecto o https://codeberg.org/dueño/repo) o dueño/repo para GitHub.', 'GitHub Release Backup', 'OK', 'Warning') | Out-Null
         $txtRepo.Focus() | Out-Null
         return $null
@@ -426,7 +506,7 @@ function Get-ValidatedInput {
         [System.Windows.Forms.MessageBox]::Show("La carpeta de destino no es válida:`n$destination", 'GitHub Release Backup', 'OK', 'Warning') | Out-Null
         return $null
     }
-    return [PSCustomObject]@{ Repo = $repoInfo; Destination = $destination }
+    return [PSCustomObject]@{ Repo = $repoInfo; List = $listPath; PastedCount = $pastedCount; Destination = $destination }
 }
 
 function Start-Run([string]$Mode) {
@@ -438,14 +518,14 @@ function Start-Run([string]$Mode) {
         Destination       = $inputValues.Destination
         SkipGitMirror     = $chkSkipMirror.Checked
         Provider          = (Get-SelectedProvider)
+        RepositoryList    = $txtList.Text.Trim()
+        Snapshot          = $chkSnapshot.Checked
         RetryCount        = [int]$numRetry.Value
         RetryDelaySeconds = [int]$numDelay.Value
     })
 
-    $parameters = @{
-        Repository  = $inputValues.Repo.Url
-        Destination = $inputValues.Destination
-    }
+    $parameters = @{ Destination = $inputValues.Destination }
+    if ($inputValues.List) { $parameters.RepositoryList = $inputValues.List } else { $parameters.Repository = $inputValues.Repo.Url }
     $selectedProvider = Get-SelectedProvider
     if ($selectedProvider -ne 'Auto') { $parameters.Provider = $selectedProvider }
     $switches = @()
@@ -456,13 +536,19 @@ function Start-Run([string]$Mode) {
         $parameters.RetryCount = [int]$numRetry.Value
         $parameters.RetryDelaySeconds = [int]$numDelay.Value
         if ($chkSkipMirror.Checked) { $switches += 'SkipGitMirror' }
+        if ($chkSnapshot.Checked) { $switches += 'Snapshot' }
     }
+    $script:LastBackupFolder = $null
+    $script:LastRunRoot = $null
+    $script:LastRunWasList = [bool]$inputValues.List
+    $runLabel = if ($inputValues.PastedCount -gt 0) { '{0} repositorios pegados' -f $inputValues.PastedCount } elseif ($inputValues.List) { 'lista ' + [IO.Path]::GetFileName($inputValues.List) } else { '{0}/{1}' -f $inputValues.Repo.Owner, $inputValues.Repo.Repo }
+    $runFileLabel = if ($inputValues.PastedCount -gt 0) { 'lista_pegada' } elseif ($inputValues.List) { 'lista_' + [IO.Path]::GetFileNameWithoutExtension($inputValues.List) } else { '{0}_{1}' -f $inputValues.Repo.Owner, $inputValues.Repo.Repo }
 
     $txtLog.Clear()
-    $script:LogFilePath = New-GuiLogPath -Mode $Mode -RepoName ("{0}_{1}" -f $inputValues.Repo.Owner, $inputValues.Repo.Repo)
+    $script:LogFilePath = New-GuiLogPath -Mode $Mode -RepoName $runFileLabel
     $btnOpenLog.Enabled = [bool]$script:LogFilePath
     $title = if ($Mode -eq 'Verify') { 'Verificando' } else { 'Backup de' }
-    Add-LogLine ("=== {0} {1}/{2} en {3} ===" -f $title, $inputValues.Repo.Owner, $inputValues.Repo.Repo, $inputValues.Destination)
+    Add-LogLine ("=== {0} {1} en {2} ===" -f $title, $runLabel, $inputValues.Destination)
 
     try {
         $command = New-BackupCommand -ScriptPath $BackupScript -Parameters $parameters -Switches $switches
@@ -541,6 +627,7 @@ $timer.Add_Tick({
         foreach ($line in $result.Lines) {
             # La carpeta real del backup la informa el script ("Destino: ...").
             if (-not $line.IsError -and $line.Text -match '\[INFO\] Destino: (.+)$') { $script:LastBackupFolder = $Matches[1].Trim() }
+            if (-not $line.IsError -and $line.Text -match '\[INFO\] Carpeta de esta copia: (.+)$') { $script:LastRunRoot = $Matches[1].Trim() }
             if ($line.IsError) { Add-LogLine ('[stderr] ' + $line.Text) } else { Add-LogLine $line.Text }
         }
         if ($result.Finished) { Complete-Run }
@@ -570,6 +657,16 @@ $btnOpenLog.Add_Click({
     }
 })
 
+$btnList.Add_Click({
+    $dialog = New-Object System.Windows.Forms.OpenFileDialog
+    $dialog.Title = 'Lista de repositorios'
+    $dialog.Filter = 'Listas de repositorios (*.txt;*.csv)|*.txt;*.csv|Todos los archivos (*.*)|*.*'
+    if ($txtList.Text -and (Test-Path -LiteralPath $txtList.Text)) { $dialog.FileName = $txtList.Text }
+    if ($dialog.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { $txtList.Text = $dialog.FileName }
+    $dialog.Dispose()
+})
+$btnListClear.Add_Click({ $txtList.Text = '' })
+
 $btnBackup.Add_Click({ Start-Run 'Backup' })
 $btnVerify.Add_Click({ Start-Run 'Verify' })
 
@@ -586,8 +683,13 @@ $btnOpen.Add_Click({
     $destination = $txtDest.Text.Trim()
     if (-not $destination) { return }
     $target = $destination
-    $repoInfo = Resolve-RepositoryInput -Text $txtRepo.Text -Provider (Get-SelectedProvider)
-    if ($script:LastBackupFolder -and (Test-Path -LiteralPath $script:LastBackupFolder) -and
+    $pastedForOpen = @(Get-PastedRepositories)
+    $repoInfo = if ($pastedForOpen.Count -eq 1) { Resolve-RepositoryInput -Text $pastedForOpen[0] -Provider (Get-SelectedProvider) } else { $null }
+    if ($script:LastRunWasList) {
+        # Una lista: la carpeta de la copia (si se creó una) o el destino.
+        if ($script:LastRunRoot -and (Test-Path -LiteralPath $script:LastRunRoot)) { $target = $script:LastRunRoot }
+    }
+    elseif ($script:LastBackupFolder -and (Test-Path -LiteralPath $script:LastBackupFolder) -and
         $script:LastBackupFolder.StartsWith($destination, [StringComparison]::OrdinalIgnoreCase)) {
         $target = $script:LastBackupFolder
     }
@@ -619,6 +721,8 @@ $form.Add_FormClosing({
 $script:Cancelled = $false
 $script:LastLogFilePath = $null
 $script:LastBackupFolder = $null
+$script:LastRunRoot = $null
+$script:LastRunWasList = $false
 [void]$form.ShowDialog()
 $timer.Dispose()
 $form.Dispose()
