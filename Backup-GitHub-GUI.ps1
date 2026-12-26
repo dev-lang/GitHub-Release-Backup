@@ -438,6 +438,9 @@ function Set-Running([bool]$Running) {
         $control.Enabled = -not $Running
     }
     $btnCancel.Enabled = $Running
+    # Mientras corre, la ventana no se puede cerrar (ver FormClosing) y el título lo indica.
+    $script:IsRunning = $Running
+    $form.Text = if ($Running) { 'GitHub Release Backup — en curso (no cierres la ventana)' } else { 'GitHub Release Backup' }
 }
 
 function Get-SelectedProvider {
@@ -671,7 +674,8 @@ $btnBackup.Add_Click({ Start-Run 'Backup' })
 $btnVerify.Add_Click({ Start-Run 'Verify' })
 
 $btnCancel.Add_Click({
-    $answer = [System.Windows.Forms.MessageBox]::Show('¿Cancelar la ejecución en curso?', 'GitHub Release Backup', 'YesNo', 'Question')
+    # "No" es el botón por defecto: un Enter o un espacio sin querer no cancela.
+    $answer = [System.Windows.Forms.MessageBox]::Show("¿Cancelar la ejecución en curso?`n`nLas descargas incompletas se retoman la próxima vez.", 'GitHub Release Backup', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
     if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
         $script:Cancelled = $true
         Set-Status 'Cancelando...' ([System.Drawing.Color]::DarkOrange)
@@ -707,18 +711,25 @@ $btnOpen.Add_Click({
 
 $form.Add_FormClosing({
     param($eventSender, $e)
-    if ($script:CurrentRun -and -not $script:CurrentRun.Process.HasExited) {
-        $answer = [System.Windows.Forms.MessageBox]::Show('Hay una ejecución en curso. ¿Cancelarla y cerrar?', 'GitHub Release Backup', 'YesNo', 'Warning')
-        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) {
-            $e.Cancel = $true
-            return
-        }
+    if (-not $script:IsRunning) { return }
+
+    # Apagado o cierre de sesión de Windows, o el Administrador de tareas: no se
+    # puede impedir; se detiene el backup para no dejar procesos sueltos.
+    if ($e.CloseReason -in @([System.Windows.Forms.CloseReason]::WindowsShutDown, [System.Windows.Forms.CloseReason]::TaskManagerClosing)) {
         $timer.Stop()
         Stop-CurrentRun
+        return
     }
+
+    # Con una ejecución en curso, la ventana no se cierra: primero hay que cancelar.
+    $e.Cancel = $true
+    [System.Windows.Forms.MessageBox]::Show(
+        "Hay una ejecución en curso, así que la ventana no se cierra.`n`nSi querés detenerla, tocá Cancelar y, cuando termine, cerrá la ventana.",
+        'GitHub Release Backup', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
 })
 
 $script:Cancelled = $false
+$script:IsRunning = $false
 $script:LastLogFilePath = $null
 $script:LastBackupFolder = $null
 $script:LastRunRoot = $null
