@@ -4,7 +4,7 @@ param(
     [string]$Owner,
     [string]$Repo,
     [string]$Destination = "D:\GitHub-Backups",
-    [ValidateSet('Auto', 'GitHub', 'Gitea', 'GitLab')][string]$Provider = 'Auto',
+    [ValidateSet('Auto', 'GitHub', 'Gitea', 'GitLab', 'Git')][string]$Provider = 'Auto',
     [string]$ServerUrl,
     [switch]$SkipGitMirror,
     [switch]$VerifyOnly,
@@ -122,8 +122,18 @@ function Invoke-GitCapture {
     # stderr lines abort the script under Windows PowerShell 5.1.
     param([Parameter(Mandatory=$true)][string[]]$Arguments)
     $ErrorActionPreference = 'Continue'
-    $output = @(& git @Arguments 2>&1 | ForEach-Object { [string]$_ })
-    return [PSCustomObject]@{ ExitCode = $LASTEXITCODE; Output = ($output -join ' ') }
+    # Sin preguntas por usuario/contraseña en la consola: un repo que pide
+    # credenciales falla en lugar de dejar el backup esperando.
+    $previousPrompt = $env:GIT_TERMINAL_PROMPT
+    $env:GIT_TERMINAL_PROMPT = '0'
+    try {
+        $output = @(& git @Arguments 2>&1 | ForEach-Object { [string]$_ })
+        $code = $LASTEXITCODE
+    }
+    finally {
+        if ($null -eq $previousPrompt) { Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue } else { $env:GIT_TERMINAL_PROMPT = $previousPrompt }
+    }
+    return [PSCustomObject]@{ ExitCode = $code; Output = ($output -join ' ') }
 }
 
 function Test-GitBundleFile {
@@ -449,6 +459,12 @@ $script:Source = Resolve-BackupSource -Repository $Repository -Owner $Owner -Rep
 $Owner = $script:Source.Namespace
 $Repo = $script:Source.Name
 
+if ($script:Source.Provider -eq 'Git' -and -not $VerifyOnly) {
+    # Un repositorio Git genérico solo tiene mirror y bundle.
+    if ($SkipGitMirror) { throw 'Con un repositorio Git genérico no hay releases: -SkipGitMirror dejaría el backup vacío.' }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Para un repositorio Git genérico hace falta Git instalado.' }
+}
+
 $BaseDir = Join-Path $Destination $Repo
 $ReleaseDir = Join-Path $BaseDir 'releases'
 $LogDir = Join-Path $BaseDir 'logs'
@@ -563,7 +579,12 @@ catch {
     Write-Log -Level ERROR -Message "No se pudieron consultar los releases: $($_.Exception.Message)"
     exit 1
 }
-Write-Log -Level SUCCESS -Message "Releases encontrados: $($AllReleases.Count)"
+if ($script:Source.Provider -eq 'Git') {
+    Write-Log -Message 'Repositorio Git genérico: no tiene releases; se respaldan el Git mirror y el bundle.'
+}
+else {
+    Write-Log -Level SUCCESS -Message "Releases encontrados: $($AllReleases.Count)"
+}
 
 # Save fresh release index atomically.
 $indexPath = Join-Path $BaseDir 'releases-index.json'

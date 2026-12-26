@@ -48,14 +48,18 @@ function Resolve-RepositoryInput {
     $hasProjectSeparator = $path -match '/-/'
     $path = ($path -split '/-/')[0]
     $segments = @($path.Trim('/') -split '/' | Where-Object { $_ })
-    if ($segments.Count -lt 2) { return $null }
+    # Un repositorio Git genérico puede estar en la raíz del servidor (https://host/repo.git).
+    $knownHost = $hostName -in @('github.com', 'gitlab.com', 'codeberg.org', 'gitea.com')
+    $minSegments = if ($Provider -eq 'Git' -or ($Provider -eq 'Auto' -and -not $knownHost)) { 1 } else { 2 }
+    if ($segments.Count -lt $minSegments) { return $null }
     $segments[$segments.Count - 1] = $segments[$segments.Count - 1] -replace '\.git$', ''
 
     # GitLab admite grupos/subgrupos: el proyecto es el último segmento.
-    $gitLabStyle = ($Provider -eq 'GitLab') -or ($hostName -eq 'gitlab.com') -or $hasProjectSeparator -or
+    # El modo Git genérico también usa el último segmento como nombre.
+    $gitLabStyle = ($Provider -in @('GitLab', 'Git')) -or ($segments.Count -eq 1) -or ($hostName -eq 'gitlab.com') -or $hasProjectSeparator -or
         (($Provider -eq 'Auto') -and ($hostName -notin @('github.com', 'codeberg.org', 'gitea.com')) -and $segments.Count -gt 2)
     if ($gitLabStyle) {
-        $owner = ($segments[0..($segments.Count - 2)]) -join '/'
+        $owner = if ($segments.Count -gt 1) { ($segments[0..($segments.Count - 2)]) -join '/' } else { '' }
         $repo = $segments[$segments.Count - 1]
     }
     else {
@@ -355,12 +359,13 @@ $numDelay.Value = [Math]::Min(60, [Math]::Max(1, [int]$settings.RetryDelaySecond
 $lblProvider = New-Label 'Plataforma:'
 $cmbProvider = New-Object System.Windows.Forms.ComboBox
 $cmbProvider.DropDownStyle = 'DropDownList'
-$cmbProvider.Width = 190
+$cmbProvider.Width = 240
 $script:ProviderOptions = @(
     [PSCustomObject]@{ Text = 'Automática (por la URL)'; Value = 'Auto' },
     [PSCustomObject]@{ Text = 'GitHub'; Value = 'GitHub' },
     [PSCustomObject]@{ Text = 'Gitea / Forgejo / Codeberg'; Value = 'Gitea' },
-    [PSCustomObject]@{ Text = 'GitLab'; Value = 'GitLab' }
+    [PSCustomObject]@{ Text = 'GitLab'; Value = 'GitLab' },
+    [PSCustomObject]@{ Text = 'Git genérico (solo mirror y bundle)'; Value = 'Git' }
 )
 foreach ($option in $script:ProviderOptions) { [void]$cmbProvider.Items.Add($option.Text) }
 $savedProvider = [array]::IndexOf(@($script:ProviderOptions | ForEach-Object { $_.Value }), [string]$settings.Provider)

@@ -23,6 +23,7 @@ $script:ProviderNames = @{
     'GitHub' = 'GitHub'
     'Gitea'  = 'Gitea/Forgejo'
     'GitLab' = 'GitLab'
+    'Git'    = 'Git genérico'
     'Unknown' = 'plataforma no detectada'
 }
 
@@ -98,7 +99,8 @@ function Split-RepositoryUrl {
 
 function Find-ProviderForServer {
     # Para servidores propios: prueba la API de Gitea/Forgejo y luego la de GitLab.
-    param([string]$Server, [string[]]$Segments)
+    # Si ninguna responde y la URL se puede clonar con git, es un repositorio Git genérico.
+    param([string]$Server, [string[]]$Segments, [string]$RepositoryUrl)
 
     $headers = @{ 'User-Agent' = 'GitHub-Release-Backup'; 'Accept' = 'application/json' }
     try {
@@ -116,8 +118,13 @@ function Find-ProviderForServer {
         catch { }
     }
 
+    if ($RepositoryUrl -and (Get-Command git -ErrorAction SilentlyContinue)) {
+        $probe = Invoke-GitCapture -Arguments @('ls-remote', '--heads', '--', $RepositoryUrl)
+        if ($probe.ExitCode -eq 0) { return 'Git' }
+    }
+
     $hostName = ([Uri]$Server).Host
-    throw "No se pudo detectar la plataforma de $hostName. Elegí la plataforma (en la interfaz, el desplegable Plataforma; en la línea de comandos, -Provider Gitea o -Provider GitLab). Si el servidor está en una subruta, indicá también -ServerUrl."
+    throw "No se pudo detectar la plataforma de $hostName ni clonar la URL con git. Elegí la plataforma (en la interfaz, el desplegable Plataforma; en la línea de comandos, -Provider Gitea, GitLab o Git). Si el servidor está en una subruta, indicá también -ServerUrl."
 }
 
 function Resolve-BackupSource {
@@ -125,7 +132,7 @@ function Resolve-BackupSource {
         [string]$Repository,
         [string]$Owner,
         [string]$Repo,
-        [ValidateSet('Auto', 'GitHub', 'Gitea', 'GitLab', 'Unknown')][string]$Provider = 'Auto',
+        [ValidateSet('Auto', 'GitHub', 'Gitea', 'GitLab', 'Git', 'Unknown')][string]$Provider = 'Auto',
         [string]$ServerUrl,
         # Sin red (por ejemplo, -VerifyOnly): no se consulta el servidor para detectar la plataforma.
         [switch]$Offline,
@@ -139,6 +146,9 @@ function Resolve-BackupSource {
     }
 
     if ($Repository) {
+        if ($Provider -eq 'Git' -and $Repository.Trim() -notmatch '^https?://') {
+            throw 'El modo Git genérico acepta URLs http:// o https://.'
+        }
         $parts = Split-RepositoryUrl -Url $Repository -ServerUrl $ServerUrl
         $server = $parts.Server
         $segments = @($parts.Segments)
@@ -165,7 +175,7 @@ function Resolve-BackupSource {
     }
 
     $knownProvider = if ($script:KnownHosts.ContainsKey($hostName)) { $script:KnownHosts[$hostName] } else { $null }
-    if ($knownProvider -and $Provider -ne 'Auto' -and $Provider -ne $knownProvider) {
+    if ($knownProvider -and $Provider -notin @('Auto', 'Git') -and $Provider -ne $knownProvider) {
         throw ("La URL es de {0} ({1}), pero se eligió la plataforma {2}. Elegí {1} o la detección automática." -f $hostName, $script:ProviderNames[$knownProvider], $script:ProviderNames[$Provider])
     }
 
@@ -178,6 +188,7 @@ function Resolve-BackupSource {
             if ($segments.Count -gt 2) {
                 # Sin red no se sabe si es Gitea (dueño/repo/...) o GitLab (grupo/sub/proyecto):
                 # se usa la carpeta de backup que ya exista para alguna de las dos lecturas.
+                # (Un repositorio Git genérico usa la misma carpeta que la lectura de GitLab: el último segmento.)
                 $candidates = @(
                     [PSCustomObject]@{ Provider = 'Gitea'; Segments = @($segments[0], ($segments[1] -replace '\.git$', '')) },
                     [PSCustomObject]@{ Provider = 'GitLab'; Segments = $segments }
@@ -185,6 +196,7 @@ function Resolve-BackupSource {
                 $found = @($candidates | Where-Object {
                     $BackupRoot -and (Test-Path -LiteralPath (Join-Path (Join-Path $BackupRoot $_.Segments[$_.Segments.Count - 1]) 'SHA256-MANIFEST.csv'))
                 })
+                if ($found.Count -eq 2 -and $found[0].Segments[-1] -eq $found[1].Segments[-1]) { $found = @($found[1]) }
                 if ($found.Count -ne 1) {
                     throw "No se puede saber sin conexión qué parte de la URL es el repositorio en $hostName. Elegí la plataforma (desplegable Plataforma o -Provider Gitea / -Provider GitLab)."
                 }
@@ -193,7 +205,7 @@ function Resolve-BackupSource {
             }
         }
         else {
-            $Provider = Find-ProviderForServer -Server $server -Segments $segments
+            $Provider = Find-ProviderForServer -Server $server -Segments $segments -RepositoryUrl $Repository
         }
     }
 
@@ -209,8 +221,12 @@ function Resolve-BackupSource {
         $segments = @($segments[0..($segments.Count - 2)])
     }
 
-    # GitHub y Gitea usan dueño/repo; GitLab admite grupos y subgrupos.
-    if ($Provider -in @('GitLab', 'Unknown')) {
+    # GitHub y Gitea usan dueño/repo; GitLab admite grupos y subgrupos; un
+    # repositorio Git genérico puede tener cualquier ruta (el último segmento es el nombre).
+    if ($Provider -in @('Git', 'Unknown')) {
+        if ($segments.Count -lt 1) { throw 'URL incompleta: falta la ruta del repositorio.' }
+    }
+    elseif ($Provider -eq 'GitLab') {
         if ($segments.Count -lt 2) { throw "URL de GitLab incompleta: se esperaba grupo/proyecto." }
     }
     else {
@@ -227,8 +243,8 @@ function Resolve-BackupSource {
     }
 
     $name = $segments[$segments.Count - 1]
-    $namespace = ($segments[0..($segments.Count - 2)]) -join '/'
-    $fullPath = "$namespace/$name"
+    $namespace = if ($segments.Count -gt 1) { ($segments[0..($segments.Count - 2)]) -join '/' } else { '' }
+    $fullPath = if ($namespace) { "$namespace/$name" } else { $name }
 
     $source = [PSCustomObject]@{
         Provider     = $Provider
@@ -255,6 +271,11 @@ function Resolve-BackupSource {
         'GitLab' {
             $source.ApiBase = "$server/api/v4/projects/$([Uri]::EscapeDataString($fullPath))"
             $source.Headers['Accept'] = 'application/json'
+        }
+        'Git' {
+            # Se clona exactamente la URL indicada (algunos servidores no agregan .git solos).
+            if ($Repository) { $source.CloneUrl = (($Repository.Trim() -split '#')[0]).TrimEnd('/') }
+            $source.WebUrl = $source.CloneUrl
         }
     }
     return $source
@@ -375,6 +396,10 @@ function Get-SourceReleases {
         'GitLab' {
             $raw = Get-PagedResults -Source $Source -UrlForPage { param($p) "$($Source.ApiBase)/releases?per_page=100&page=$p" }
             $converter = 'ConvertFrom-GitLabRelease'
+        }
+        'Git' {
+            # Un repositorio Git suelto no tiene releases: solo se respaldan mirror y bundle.
+            return
         }
     }
 

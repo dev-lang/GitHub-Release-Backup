@@ -11,8 +11,11 @@ A PowerShell utility to back up releases, downloadable assets, source archives, 
 | GitHub (github.com) | Yes | `https://github.com/owner/repo` |
 | GitLab (gitlab.com or self-hosted) | gitlab.com: yes; self-hosted: by probing its API | `https://gitlab.com/group/subgroup/project` |
 | Codeberg, Gitea, Forgejo (codeberg.org, gitea.com or self-hosted) | codeberg.org and gitea.com: yes; self-hosted: by probing its API | `https://codeberg.org/owner/repo` |
+| Any other Git server (generic Git: Git mirror and bundle only, no releases) | Yes, when the URL can be cloned and no other platform matches | `https://git.example.com/path/repo.git` |
 
-For a self-hosted server, the script first tries the Gitea/Forgejo API (`/api/v1/version`) and then the GitLab API. If neither answers, pass `-Provider Gitea` or `-Provider GitLab`. If the server lives under a sub-path (for example `https://example.com/git/`), also pass `-ServerUrl "https://example.com/git"`.
+For a self-hosted server, the script first tries the Gitea/Forgejo API (`/api/v1/version`), then the GitLab API, and finally `git ls-remote` on the URL; if the URL can be cloned, it is backed up as a generic Git repository. If nothing answers, pass `-Provider Gitea`, `-Provider GitLab` or `-Provider Git`.
+
+Generic Git (`-Provider Git`) works with any `http://` or `https://` URL that `git clone` accepts, on any host (including GitHub, GitLab or Gitea when only the history is wanted). The URL is cloned exactly as given; the backup folder is named after the last part of the URL without `.git`. It needs Git installed, cannot be combined with `-SkipGitMirror`, and a repository that asks for a user name or password fails instead of waiting for input. Web archives such as the Wayback Machine usually store pages, not a working Git server, so their `.git` URLs normally cannot be cloned; check with `git ls-remote <url>` first. If the server lives under a sub-path (for example `https://example.com/git/`), also pass `-ServerUrl "https://example.com/git"`.
 
 The platform you choose must match the URL's host: for example, a `gitlab.com` URL with `-Provider Gitea` is rejected. In the graphical interface, servers under a sub-path need the command line (`-ServerUrl`).
 
@@ -83,7 +86,14 @@ The interface runs `Backup-GitHub.ps1` in a separate PowerShell process, so it d
 .\Backup-GitHub.ps1 -Repository "https://example.com/gitlab/group/project" -Provider GitLab -ServerUrl "https://example.com/gitlab"
 ```
 
-`-Provider` accepts `Auto` (default), `GitHub`, `Gitea` (also for Forgejo and Codeberg) and `GitLab`.
+`-Provider` accepts `Auto` (default), `GitHub`, `Gitea` (also for Forgejo and Codeberg), `GitLab` and `Git` (generic Git: mirror and bundle only).
+
+### Back up any Git repository (generic Git)
+
+```powershell
+.\Backup-GitHub.ps1 -Repository "https://git.example.com/projects/tool.git"
+.\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -Provider Git
+```
 
 ### Back up a list of repositories
 
@@ -222,6 +232,7 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 - [x] Detailed execution logs and JSON reports.
 - [x] Git bundle generation and verification.
 - [x] GitLab, Codeberg and Gitea/Forgejo support, with automatic platform detection.
+- [x] Generic Git repositories from any server (Git mirror and bundle).
 - [ ] Private repository support using access tokens.
 - [ ] Git LFS and Wiki backup.
 - [x] Bulk backup of multiple repositories from TXT or CSV lists, with a global report.
