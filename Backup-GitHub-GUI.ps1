@@ -100,7 +100,9 @@ try {
     # text. Otherwise Windows PowerShell 5.1 serializes them to stderr as CLIXML
     # (including one record per download progress update).
     & $(ConvertTo-PSLiteral -Value $ScriptPath) $($parts -join ' ') *>&1 | ForEach-Object {
-        if (`$_ -is [System.Management.Automation.ErrorRecord]) { '[ERROR] ' + `$_.Exception.Message } else { [string]`$_ }
+        if (`$_ -is [System.Management.Automation.ErrorRecord]) { '[ERROR] ' + `$_.Exception.Message }
+        elseif (`$_.PSObject.TypeNames -contains 'GitHubReleaseBackup.Preview') { '[PREVIEW] ' + (ConvertTo-Json -InputObject `$_ -Compress) }
+        else { [string]`$_ }
     }
     if (`$null -eq `$LASTEXITCODE) { exit 0 }
     exit `$LASTEXITCODE
@@ -203,13 +205,14 @@ function Read-GuiSettings {
         Provider          = 'Auto'
         RepositoryList    = ''
         Snapshot          = $false
+        Preview           = $true
         RetryCount        = 5
         RetryDelaySeconds = 3
     }
     try {
         if (Test-Path -LiteralPath $SettingsPath) {
             $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider', 'RepositoryList', 'Snapshot') {
+            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider', 'RepositoryList', 'Snapshot', 'Preview') {
                 if ($null -ne $saved.$name -and [string]$saved.$name -ne '') { $defaults.$name = $saved.$name }
             }
         }
@@ -347,6 +350,11 @@ $chkSnapshot.Text = 'Copia nueva en carpeta con fecha y hora'
 $chkSnapshot.AutoSize = $true
 $chkSnapshot.Checked = [bool]$settings.Snapshot
 $chkSnapshot.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
+$chkPreview = New-Object System.Windows.Forms.CheckBox
+$chkPreview.Text = 'Elegir qué bajar antes de empezar'
+$chkPreview.AutoSize = $true
+$chkPreview.Checked = [bool]$settings.Preview
+$chkPreview.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
 $lblRetry = New-Label 'Reintentos:'
 $numRetry = New-Object System.Windows.Forms.NumericUpDown
 $numRetry.Minimum = 1; $numRetry.Maximum = 10; $numRetry.Width = 55
@@ -371,7 +379,7 @@ foreach ($option in $script:ProviderOptions) { [void]$cmbProvider.Items.Add($opt
 $savedProvider = [array]::IndexOf(@($script:ProviderOptions | ForEach-Object { $_.Value }), [string]$settings.Provider)
 $cmbProvider.SelectedIndex = [Math]::Max(0, $savedProvider)
 $lblRetry.Margin = New-Object System.Windows.Forms.Padding(18, 8, 6, 3)
-$options.Controls.AddRange(@($lblProvider, $cmbProvider, $chkSkipMirror, $chkSnapshot, $lblRetry, $numRetry, $lblDelay, $numDelay))
+$options.Controls.AddRange(@($lblProvider, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $lblRetry, $numRetry, $lblDelay, $numDelay))
 $layout.Controls.Add($options, 1, 4)
 $layout.SetColumnSpan($options, 2)
 
@@ -439,7 +447,7 @@ function Set-Status([string]$Text, [System.Drawing.Color]$Color) {
 }
 
 function Set-Running([bool]$Running) {
-    foreach ($control in @($txtRepo, $txtList, $btnList, $btnListClear, $txtDest, $btnBrowse, $cmbProvider, $chkSkipMirror, $chkSnapshot, $numRetry, $numDelay, $btnBackup, $btnVerify)) {
+    foreach ($control in @($txtRepo, $txtList, $btnList, $btnListClear, $txtDest, $btnBrowse, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $numRetry, $numDelay, $btnBackup, $btnVerify)) {
         $control.Enabled = -not $Running
     }
     $btnCancel.Enabled = $Running
@@ -459,10 +467,10 @@ function Get-PastedRepositories {
 
 function New-PastedListFile {
     # Guarda la lista pegada como .txt para pasarla al script con -RepositoryList.
-    param([string[]]$Urls)
+    param([string[]]$Urls, [string]$Name = 'lista-pegada')
     $dir = Join-Path $SettingsDir 'listas-pegadas'
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    $path = Join-Path $dir ('lista-pegada_{0}.txt' -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    $path = Join-Path $dir ('{0}_{1}.txt' -f $Name, (Get-Date -Format 'yyyyMMdd_HHmmss'))
     [IO.File]::WriteAllLines($path, $Urls, (New-Object System.Text.UTF8Encoding($false)))
     return $path
 }
@@ -517,6 +525,133 @@ function Get-ValidatedInput {
     return [PSCustomObject]@{ Repo = $repoInfo; List = $listPath; PastedCount = $pastedCount; Destination = $destination }
 }
 
+function Show-PreviewDialog {
+    # Lista el último release y el último commit de cada repositorio para elegir qué
+    # bajar. Devuelve $null si se cancela, o los repositorios marcados.
+    param([Parameter(Mandatory = $true)][hashtable]$Parameters, [string[]]$Switches = @())
+
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Name = 'PreviewDialog'
+    $dialog.Text = 'Elegir qué bajar'
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.Font = $form.Font
+    $dialog.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+    $dialog.ClientSize = New-Object System.Drawing.Size(940, 420)
+    $dialog.MinimumSize = New-Object System.Drawing.Size(640, 300)
+    $dialog.MinimizeBox = $false
+    $dialog.ShowInTaskbar = $false
+
+    $grid = New-Object System.Windows.Forms.TableLayoutPanel
+    $grid.Dock = 'Fill'
+    $grid.Padding = New-Object System.Windows.Forms.Padding(10)
+    $grid.ColumnCount = 1
+    $grid.RowCount = 3
+    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', 100)))
+    [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
+    [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Percent', 100)))
+    [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
+    $dialog.Controls.Add($grid)
+
+    $lblInfo = New-Object System.Windows.Forms.Label
+    $lblInfo.AutoSize = $true
+    $lblInfo.Margin = New-Object System.Windows.Forms.Padding(3, 3, 3, 8)
+    $lblInfo.Text = 'Consultando los repositorios...'
+    $grid.Controls.Add($lblInfo, 0, 0)
+
+    $listRepos = New-Object System.Windows.Forms.ListView
+    $listRepos.View = 'Details'
+    $listRepos.CheckBoxes = $true
+    $listRepos.FullRowSelect = $true
+    $listRepos.ShowItemToolTips = $true
+    $listRepos.HeaderStyle = 'Nonclickable'
+    $listRepos.Dock = 'Fill'
+    # El ancho de las columnas no se ajusta solo a la escala de la pantalla.
+    $graphics = $form.CreateGraphics(); $scale = $graphics.DpiX / 96; $graphics.Dispose()
+    foreach ($column in @(@('Repositorio', 300), @('Último release', 130), @('Publicado', 115), @('Último commit', 115), @('Estado', 250))) { [void]$listRepos.Columns.Add($column[0], [int]($column[1] * $scale)) }
+    $grid.Controls.Add($listRepos, 0, 1)
+
+    $bar = New-Object System.Windows.Forms.FlowLayoutPanel
+    $bar.AutoSize = $true
+    $bar.Dock = 'Fill'
+    $makeButton = { param($Text) $button = New-Object System.Windows.Forms.Button; $button.Text = $Text; $button.AutoSize = $true; $button }
+    $btnAccept = & $makeButton 'Bajar los marcados'
+    $btnAccept.Enabled = $false
+    $btnAccept.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $btnNo = & $makeButton 'Cancelar'
+    $btnNo.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $btnAll = & $makeButton 'Marcar todos'
+    $btnAll.Margin = New-Object System.Windows.Forms.Padding(30, 3, 3, 3)
+    $btnNews = & $makeButton 'Solo con novedades'
+    $btnNone = & $makeButton 'Ninguno'
+    $bar.Controls.AddRange(@($btnAccept, $btnNo, $btnAll, $btnNews, $btnNone))
+    $grid.Controls.Add($bar, 0, 2)
+    $dialog.AcceptButton = $btnAccept
+    $dialog.CancelButton = $btnNo
+
+    $state = @{ Run = $null; Done = $false; Failure = ''; Total = 0 }
+    # "Sin novedades" arranca sin marcar; lo que no se pudo consultar del todo, marcado.
+    $wanted = { param($Row) $Row.Status -notin @('UP_TO_DATE', 'ERROR') }
+    $refresh = {
+        $checked = $listRepos.CheckedItems.Count
+        $btnAccept.Text = if ($state.Done -and $listRepos.Items.Count -eq 0) { 'Bajar igual' } else { "Bajar los marcados ($checked)" }
+        $btnAccept.Enabled = $state.Done -and ($checked -gt 0 -or $listRepos.Items.Count -eq 0)
+    }
+    $finish = {
+        $state.Done = $true
+        $count = $listRepos.Items.Count
+        $news = @($listRepos.Items | Where-Object { & $wanted $_.Tag }).Count
+        $lblInfo.Text = if ($count -eq 0) { "No se pudo consultar: $($state.Failure)" }
+            elseif ($count -lt $state.Total) { "Se consultaron $count de $($state.Total); los demás no aparecen. $($state.Failure)" }
+            else { "Repositorios: $count. Con algo para bajar: $news. Marcá los que quieras bajar ahora." }
+        & $refresh
+    }
+    $listRepos.Add_ItemChecked({ & $refresh })
+    $btnAll.Add_Click({ foreach ($item in $listRepos.Items) { $item.Checked = $true } })
+    $btnNone.Add_Click({ foreach ($item in $listRepos.Items) { $item.Checked = $false } })
+    $btnNews.Add_Click({ foreach ($item in $listRepos.Items) { $item.Checked = [bool](& $wanted $item.Tag) } })
+
+    $previewTimer = New-Object System.Windows.Forms.Timer
+    $previewTimer.Interval = 200
+    $previewTimer.Add_Tick({
+        try {
+            $result = Read-AvailableLines -Run $state.Run
+            foreach ($line in $result.Lines) {
+                if ($line.Text -like '`[PREVIEW`] *') {
+                    $row = $line.Text.Substring(10) | ConvertFrom-Json
+                    $item = $listRepos.Items.Add([string]$row.Repository)
+                    foreach ($text in @($row.LastRelease, $row.ReleaseDate, $row.LastCommit, $row.Detail)) { [void]$item.SubItems.Add([string]$text) }
+                    $item.Tag = $row
+                    $item.ToolTipText = [string]$row.Detail
+                    if ($row.Status -eq 'UP_TO_DATE') { $item.ForeColor = [System.Drawing.SystemColors]::GrayText }
+                    elseif ($row.Status -in @('ERROR', 'UNKNOWN')) { $item.ForeColor = [System.Drawing.Color]::Firebrick }
+                    $item.Checked = [bool](& $wanted $row)
+                    $state.Total = [int]$row.Total
+                    $lblInfo.Text = "Consultando los repositorios: $($row.Index) de $($row.Total)..."
+                }
+                elseif ($line.Text -match '\[ERROR\] (.+)$') { $state.Failure = $Matches[1] }
+            }
+            if ($result.Finished) { $previewTimer.Stop(); & $finish }
+        }
+        catch { $previewTimer.Stop(); $state.Failure = $_.Exception.Message; & $finish }
+    })
+
+    try {
+        $query = @{}
+        foreach ($name in 'Repository', 'RepositoryList', 'Destination', 'Provider') { if ($Parameters.ContainsKey($name)) { $query[$name] = $Parameters[$name] } }
+        $state.Run = Start-BackupProcess -Command (New-BackupCommand -ScriptPath $BackupScript -Parameters $query -Switches (@('Preview') + @($Switches | Where-Object { $_ -eq 'Snapshot' })))
+        $previewTimer.Start()
+        if ($dialog.ShowDialog($form) -ne [System.Windows.Forms.DialogResult]::OK) { return $null }
+        $chosen = @($listRepos.Items | Where-Object { $_.Checked } | ForEach-Object { [string]$_.Tag.Repository })
+        return [PSCustomObject]@{ Repositories = $chosen; All = ($chosen.Count -eq $listRepos.Items.Count -and ($listRepos.Items.Count -eq 0 -or $listRepos.Items.Count -eq $state.Total)) }
+    }
+    finally {
+        $previewTimer.Stop()
+        $previewTimer.Dispose()
+        if ($state.Run) { Stop-ProcessTree $state.Run.Process; $state.Run.Process.Dispose() }
+        $dialog.Dispose()
+    }
+}
+
 function Start-Run([string]$Mode) {
     $inputValues = Get-ValidatedInput
     if (-not $inputValues) { return }
@@ -528,6 +663,7 @@ function Start-Run([string]$Mode) {
         Provider          = (Get-SelectedProvider)
         RepositoryList    = $txtList.Text.Trim()
         Snapshot          = $chkSnapshot.Checked
+        Preview           = $chkPreview.Checked
         RetryCount        = [int]$numRetry.Value
         RetryDelaySeconds = [int]$numDelay.Value
     })
@@ -545,6 +681,11 @@ function Start-Run([string]$Mode) {
         $parameters.RetryDelaySeconds = [int]$numDelay.Value
         if ($chkSkipMirror.Checked) { $switches += 'SkipGitMirror' }
         if ($chkSnapshot.Checked) { $switches += 'Snapshot' }
+        if ($chkPreview.Checked) {
+            $choice = Show-PreviewDialog -Parameters $parameters -Switches $switches
+            if (-not $choice) { Set-Status 'No se empezó el backup.' ([System.Drawing.SystemColors]::ControlText); return }
+            if ($inputValues.List -and -not $choice.All) { $parameters.RepositorySelection = New-PastedListFile -Urls $choice.Repositories -Name 'seleccion' }
+        }
     }
     $script:LastBackupFolder = $null
     $script:LastRunRoot = $null
@@ -577,8 +718,10 @@ function Start-Run([string]$Mode) {
 }
 
 function Stop-CurrentRun {
-    if (-not $script:CurrentRun) { return }
-    $process = $script:CurrentRun.Process
+    if ($script:CurrentRun) { Stop-ProcessTree $script:CurrentRun.Process }
+}
+
+function Stop-ProcessTree($process) {
     if (-not $process.HasExited) {
         # taskkill /T termina también los procesos hijos (git, descargas).
         & "$env:SystemRoot\System32\taskkill.exe" /PID $process.Id /T /F 2>&1 | Out-Null

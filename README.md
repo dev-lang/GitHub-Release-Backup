@@ -40,6 +40,7 @@ Platform-specific code lives in `BackupProviders.ps1`; downloads, verification, 
 - Provides a local verification mode to detect missing or modified backup files.
 - Backs up a list of repositories (TXT or CSV) in one run, continuing when one fails, with a global report.
 - Never loses history on a force push: when a branch or tag is rewritten or deleted on the server, the previous version is kept in the same mirror and bundle, and you are told about it.
+- Shows the latest release and the last commit of each repository before starting, to choose what to download.
 - Optionally writes each run to a new time-stamped folder, so a later force push cannot overwrite an earlier copy.
 
 ## Requirements
@@ -120,6 +121,20 @@ https://example.com/gitlab/group/project,GitLab,https://example.com/gitlab
 ```
 
 Each repository is backed up in turn with the same options (`-Destination`, `-SkipGitMirror`, `-Snapshot`, retries); if one fails, the rest continue. Repeated URLs are skipped. A summary and `list-reports\list_YYYYMMDD_HHMMSS.json` are written in the destination, and the exit code is `1` if any repository failed, `2` if any verification failed, otherwise `0`. `-VerifyOnly` works with lists too; its summary and report go to the `logs` folder next to the scripts, not to the destination. Repositories with the same name must go to different destinations (see Backup layout).
+
+`owner/repo` is accepted as a shortcut for GitHub. To process only some repositories of a list, put their URLs in a text file and pass it as `-RepositorySelection`.
+
+### Check what is new before downloading
+
+```powershell
+.\Backup-GitHub.ps1 -RepositoryList "D:\Lists\repos.txt" -Preview
+```
+
+`-Preview` shows, for each repository, the latest release and its date, the date of the last commit on the main branch, and whether there is anything that the backup in `-Destination` does not have yet. It downloads nothing and writes nothing. It also works with a single `-Repository`, and returns objects, so it can be piped to `Export-Csv` or `Where-Object`.
+
+In the graphical interface, **Elegir qué bajar antes de empezar** (on by default) opens that information in a window when you start a backup, with a checkbox for each repository. Repositories without news start unchecked.
+
+It uses one API request per repository, for the releases; the commit comes from Git, which does not count towards the rate limit. The ten newest releases are compared: a change in an older one is not noticed until the next backup.
 
 ### Rewritten history (force push)
 
@@ -280,6 +295,7 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 - [x] Bulk backup of multiple repositories from TXT or CSV lists, with a global report.
 - [x] Optional time-stamped copies that keep earlier backups untouched.
 - [x] Rewritten or deleted branches and tags are kept, with a notice.
+- [x] Latest release and last commit of each repository before downloading, to choose which ones.
 - [ ] Optional GitHub Actions integration.
 
 ## License

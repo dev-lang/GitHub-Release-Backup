@@ -10,6 +10,10 @@ param(
     [switch]$VerifyOnly,
     # Archivo .txt (una URL por línea) o .csv (columnas Repository, Provider, ServerUrl).
     [string]$RepositoryList,
+    # Archivo .txt con las URLs de -RepositoryList que se procesan en esta ejecución.
+    [string]$RepositorySelection,
+    # Muestra el último release y el último commit de cada repositorio, y termina. No descarga ni escribe nada.
+    [switch]$Preview,
     # Crea una carpeta nueva DDMMYYYYHHMMSSmmm dentro del destino para esta copia.
     [switch]$Snapshot,
     [ValidateRange(1, 10)][int]$RetryCount = 5,
@@ -895,6 +899,18 @@ function Get-ReleaseFolderMap {
     return $map
 }
 
+function ConvertTo-RepositoryUrl([string]$Text) {
+    # "dueño/repo" es un atajo para GitHub.
+    $value = $Text.Trim()
+    if ($value -match '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$') { return "https://github.com/$value" }
+    return $value
+}
+
+function Get-RepositoryKey([string]$Url) {
+    # Para comparar URLs: sin importar mayúsculas, la barra final ni .git.
+    return ($Url.TrimEnd('/').ToLowerInvariant() -replace '\.git$', '')
+}
+
 function Read-RepositoryList {
     # TXT: una URL por línea; se ignoran líneas vacías y las que empiezan con #.
     # CSV: columna Repository (o Url) y, opcionales, Provider y ServerUrl.
@@ -913,14 +929,14 @@ function Read-RepositoryList {
             $providerValue = if ($row.PSObject.Properties['Provider'] -and $row.Provider) { ([string]$row.Provider).Trim() } else { $null }
             if ($providerValue -and $providerValue -notin @('Auto', 'GitHub', 'Gitea', 'GitLab', 'Git')) { throw "Plataforma no válida en la lista para ${url}: $providerValue" }
             $serverValue = if ($row.PSObject.Properties['ServerUrl'] -and $row.ServerUrl) { ([string]$row.ServerUrl).Trim() } else { $null }
-            $entries += [PSCustomObject]@{ Repository = ([string]$url).Trim(); Provider = $providerValue; ServerUrl = $serverValue }
+            $entries += [PSCustomObject]@{ Repository = (ConvertTo-RepositoryUrl $url); Provider = $providerValue; ServerUrl = $serverValue }
         }
     }
     else {
         foreach ($line in @(Get-Content -LiteralPath $Path -Encoding UTF8)) {
             $value = ([string]$line).Trim()
             if (-not $value -or $value.StartsWith('#')) { continue }
-            $entries += [PSCustomObject]@{ Repository = $value; Provider = $null; ServerUrl = $null }
+            $entries += [PSCustomObject]@{ Repository = (ConvertTo-RepositoryUrl $value); Provider = $null; ServerUrl = $null }
         }
     }
 
@@ -928,7 +944,7 @@ function Read-RepositoryList {
     $seen = @{}
     $unique = @()
     foreach ($entry in $entries) {
-        $key = $entry.Repository.TrimEnd('/').ToLowerInvariant() -replace '\.git$', ''
+        $key = Get-RepositoryKey $entry.Repository
         if ($seen.ContainsKey($key)) { Write-Log -Level WARN -Message "Repositorio repetido en la lista, se omite: $($entry.Repository)"; continue }
         $seen[$key] = $true
         $unique += $entry
@@ -953,8 +969,158 @@ function New-ListReport {
         HistoryRewritten = @($listResults | Where-Object { $_.HistoryRewrites -gt 0 }).Count
         ExitCode = $ExitCode
         Repositories = @($listResults)
-        Planned = @($entries | ForEach-Object { $_.Repository })
+        Planned = @($allEntries | ForEach-Object { $_.Repository })
+        NotSelected = @($allEntries | Where-Object { $entries -notcontains $_ } | ForEach-Object { $_.Repository })
     }
+}
+
+# -----------------------------------------------------------------------------
+# CONSULTA PREVIA (-Preview)
+# Para decidir qué bajar: último release, último commit de la rama principal y si
+# hay algo que el backup guardado en el destino no tenga. Gasta una consulta de API
+# por repositorio (los releases); lo demás sale de git, que no cuenta para el límite.
+# -----------------------------------------------------------------------------
+function Format-PreviewDate($Value) {
+    # PowerShell 7 entrega las fechas de un JSON como DateTime y 5.1, como texto.
+    if (-not $Value) { return '' }
+    if ($Value -is [datetime]) { return $Value.ToLocalTime().ToString('yyyy-MM-dd HH:mm') }
+    return [DateTimeOffset]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal).LocalDateTime.ToString('yyyy-MM-dd HH:mm')
+}
+
+function Get-PreviewProblem([string]$Message) {
+    # GitHub responde lo mismo si el repositorio no existe que si es privado.
+    if ($Message -match '\b404\b|could not read Username|Authentication failed|repository .* not found') { return 'el repositorio no existe o es privado' }
+    # PowerShell 5.1 y 7 agregan este nombre por cada línea vacía que escribe git.
+    return (($Message -replace 'System\.Management\.Automation\.RemoteException', '') -replace '\s+', ' ').Trim()
+}
+
+function Get-RemoteGitState {
+    # Commit de la rama principal, su fecha, y todas las ramas y tags del servidor.
+    param([Parameter(Mandatory=$true)]$Source, [string]$Mirror, [Parameter(Mandatory=$true)][string]$ScratchRepo)
+    $list = Invoke-GitCapture -Arguments @('ls-remote', '--', $Source.CloneUrl, 'HEAD', 'refs/heads/*', 'refs/tags/*')
+    if ($list.ExitCode -ne 0) { throw $list.Output }
+    $lines = @($list.Lines | ForEach-Object { $_ -replace "`t", ' ' } | Where-Object { $_ -notlike '*^{}' })
+    $head = [string](@($lines | Where-Object { $_ -cmatch '^[0-9a-f]{40,64} HEAD$' } | ForEach-Object { ($_ -split ' ')[0] }) | Select-Object -First 1)
+    $date = ''
+    if ($head) {
+        $show = $null
+        if ($Mirror) { $show = Invoke-GitCapture -Arguments @('-C', $Mirror, 'log', '-1', '--format=%cI', $head) }
+        if (-not $show -or $show.ExitCode -ne 0) {
+            # Baja solo ese commit, sin archivos ni historia.
+            if (-not (Test-Path -LiteralPath $ScratchRepo)) { Invoke-GitCapture -Arguments @('init', '--quiet', '--bare', $ScratchRepo) | Out-Null }
+            $fetch = Invoke-GitCapture -Arguments @('-C', $ScratchRepo, 'fetch', '--quiet', '--depth=1', '--filter=tree:0', '--no-tags', '--', $Source.CloneUrl, 'HEAD')
+            if ($fetch.ExitCode -eq 0) { $show = Invoke-GitCapture -Arguments @('-C', $ScratchRepo, 'log', '-1', '--format=%cI', 'FETCH_HEAD') }
+        }
+        if ($show -and $show.ExitCode -eq 0) { $date = [string]$show.Lines[0] }
+    }
+    return [PSCustomObject]@{ CommitDate = $date; Refs = (ConvertTo-RefMap -Lines $lines) }
+}
+
+function Get-RepositoryPreview {
+    param([Parameter(Mandatory=$true)]$Entry, [Parameter(Mandatory=$true)][string]$ScratchRepo, [Parameter(Mandatory=$true)][hashtable]$Blocked)
+    $row = [PSCustomObject]@{ PSTypeName = 'GitHubReleaseBackup.Preview'; Repository = $Entry.Repository; LastRelease = ''; ReleaseDate = ''; LastCommit = ''; Status = 'UNKNOWN'; Detail = ''; Index = 0; Total = 0 }
+    $entryProvider = if ($Entry.Provider) { $Entry.Provider } else { $Provider }
+    $entryServer = if ($Entry.ServerUrl) { $Entry.ServerUrl } else { $ServerUrl }
+    try { $source = Resolve-BackupSource -Repository $Entry.Repository -Provider $entryProvider -ServerUrl $entryServer }
+    catch { $row.Status = 'ERROR'; $row.Detail = $_.Exception.Message; return $row }
+
+    $base = Join-Path $Destination $source.Name
+    $mirror = Join-Path $Destination "$($source.Name)-git-mirror.git"
+    $saved = -not $Snapshot -and (Test-Path -LiteralPath (Join-Path $base 'metadata'))
+    $hasMirror = $saved -and (Test-Path -LiteralPath (Join-Path $mirror 'HEAD'))
+    $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
+    $news = @(); $problems = @(); $answered = $false
+
+    # Último release.
+    if ($source.Provider -ne 'Git') {
+        try {
+            if ($Blocked[$source.Server]) { throw $Blocked[$source.Server] }
+            $recent = @(Get-RecentReleases -Source $source)
+            $answered = $true
+            if ($recent.Count) {
+                $row.LastRelease = [string]$recent[-1].TagName
+                $row.ReleaseDate = Format-PreviewDate $recent[-1].SortDate
+                if ($recent[-1].Raw.prerelease) { $row.LastRelease += ' (preliminar)' }
+                $indexPath = Join-Path $base 'releases-index.json'
+                if ($saved -and (Test-Path -LiteralPath $indexPath)) {
+                    $known = @(Get-Content -LiteralPath $indexPath -Raw -Encoding UTF8 | ConvertFrom-Json | ForEach-Object { $_ })
+                    $new = @(); $edited = @()
+                    foreach ($release in $recent) {
+                        $mine = @($known | Where-Object { $_.tag_name -ceq $release.TagName })
+                        if ($mine.Count -eq 0) { $new += $release.TagName }
+                        elseif ((Get-ReleaseFingerprint $mine[0]) -cne (Get-ReleaseFingerprint $release.Raw)) { $edited += $release.TagName }
+                    }
+                    if ($new.Count) { $news += "releases nuevos: $($new -join ', ')" }
+                    if ($edited.Count) { $news += "cambiaron los archivos de $($edited -join ', ')" }
+                }
+            }
+            else { $row.LastRelease = '(sin releases)' }
+        }
+        catch {
+            $message = $_.Exception.Message
+            $wait = Get-RetryAfterSeconds -Exception $_.Exception
+            if ($wait) {
+                $message = "$($source.ProviderName) no acepta más consultas hasta las $((Get-Date).AddSeconds($wait).ToString('HH:mm'))"
+                $Blocked[$source.Server] = $message
+            }
+            $problems += Get-PreviewProblem $message
+            if ((Get-HttpStatusCode -Exception $_.Exception) -eq 404) { $row.Status = 'ERROR'; $row.Detail = "No se pudo consultar: $($problems[-1])"; return $row }
+        }
+    }
+
+    # Último commit, ramas y tags.
+    try {
+        if ($hasGit) {
+            $state = Get-RemoteGitState -Source $source -Mirror $(if ($hasMirror) { $mirror }) -ScratchRepo $ScratchRepo
+            $row.LastCommit = Format-PreviewDate $state.CommitDate
+            if ($hasMirror) {
+                $mine = Invoke-GitCapture -Arguments @('-C', $mirror, 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads', 'refs/tags')
+                $mine = ConvertTo-RefMap -Lines $mine.Lines
+                $changed = @(@($mine.Keys) + @($state.Refs.Keys) | Sort-Object -Unique -CaseSensitive | Where-Object { -not $mine.ContainsKey($_) -or -not $state.Refs.ContainsKey($_) -or $mine[$_] -cne $state.Refs[$_] })
+                if ($changed.Count -gt 0) { $news += "$($changed.Count) ramas o tags con cambios" }
+            }
+        }
+        else { $row.LastCommit = Format-PreviewDate (Get-LatestCommitDate -Source $source) }
+        $answered = $true
+    }
+    catch { $problems += Get-PreviewProblem $_.Exception.Message }
+
+    $incomplete = $false
+    if ($saved) {
+        try { $incomplete = (Get-Content -LiteralPath (Join-Path (Join-Path $base 'metadata') 'run-state.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json).Status -ne 'COMPLETED' } catch { }
+        if (-not (Test-Path -LiteralPath (Join-Path $base 'SHA256-MANIFEST.csv'))) { $incomplete = $true }
+    }
+    $row.Status = if (-not $answered) { 'ERROR' } elseif (-not $saved) { 'NEW' } elseif ($incomplete) { 'INCOMPLETE' } elseif ($news.Count) { 'CHANGED' } elseif ($problems.Count) { 'UNKNOWN' } else { 'UP_TO_DATE' }
+    $summary = switch ($row.Status) {
+        'NEW' { if ($Snapshot) { 'Copia nueva' } else { 'Sin backup todavía' } }
+        'INCOMPLETE' { 'El último backup quedó incompleto' }
+        'CHANGED' { 'Hay novedades' }
+        'UP_TO_DATE' { 'Sin novedades' }
+        'UNKNOWN' { 'Consulta incompleta' }
+        default { 'No se pudo consultar' }
+    }
+    $extra = @($news) + @($problems | Select-Object -Unique)
+    $row.Detail = $summary + $(if ($extra.Count) { ': ' + ($extra -join '; ') } else { '' })
+    if ($row.Detail.Length -gt 400) { $row.Detail = $row.Detail.Substring(0, 400) + '…' }
+    return $row
+}
+
+function Show-RepositoryPreview {
+    # Una fila por repositorio, a medida que contesta cada servidor.
+    param([Parameter(Mandatory=$true)][object[]]$Entries)
+    Update-TypeData -TypeName 'GitHubReleaseBackup.Preview' -DefaultDisplayPropertySet Repository, LastRelease, LastCommit, Detail -Force
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ('ghb-preview-' + [guid]::NewGuid().ToString('N'))
+    $blocked = @{}
+    $n = 0
+    try {
+        foreach ($entry in $Entries) {
+            $n++
+            $row = Get-RepositoryPreview -Entry $entry -ScratchRepo $scratch -Blocked $blocked
+            $row.Index = $n; $row.Total = $Entries.Count
+            $row
+        }
+    }
+    finally { if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 
 # Todo lo que sigue va dentro de este try, para cerrar siempre el log (ver el final).
@@ -965,6 +1131,28 @@ try {
 # Absolute, normalized path: git resolves relative paths against its own -C
 # directory, and the manifest derives relative names from $BaseDir.
 $Destination = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination))
+
+$ProvidersScript = Join-Path $PSScriptRoot 'BackupProviders.ps1'
+if (-not (Test-Path -LiteralPath $ProvidersScript -PathType Leaf)) {
+    throw "No se encontró BackupProviders.ps1 junto al script: $ProvidersScript"
+}
+. $ProvidersScript
+
+if ($Preview) {
+    if ($VerifyOnly) { throw 'Usá -Preview o -VerifyOnly, no los dos.' }
+    # Es una consulta rápida: si un servidor no contesta, no se lo espera cinco minutos.
+    $script:NetworkTimeout = 30
+    foreach ($limit in @($script:WebLimits.Keys)) { $script:WebLimits[$limit] = 30 }
+    # Sin ventanas de inicio de sesión de Git para un repositorio privado o inexistente.
+    $env:GCM_INTERACTIVE = 'never'
+    $previewEntries = if ($RepositoryList) { @(Read-RepositoryList -Path $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RepositoryList)) }
+        else { @([PSCustomObject]@{ Repository = $(if ($Repository) { ConvertTo-RepositoryUrl $Repository } else { "$Owner/$Repo" }); Provider = $null; ServerUrl = $null }) }
+    Show-RepositoryPreview -Entries $previewEntries
+    # Con "exit", PowerShell descarta la tabla que todavía no mostró.
+    $script:ExitCode = 0
+    $global:LASTEXITCODE = 0
+    return
+}
 
 if ($Snapshot) {
     if ($VerifyOnly) {
@@ -984,8 +1172,14 @@ if ($RepositoryList) {
         throw 'Usá -RepositoryList o un repositorio (-Repository / -Owner y -Repo), no los dos.'
     }
     $listPath = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RepositoryList))
-    $entries = @(Read-RepositoryList -Path $listPath)
-    if ($entries.Count -eq 0) { throw "La lista no tiene repositorios: $listPath" }
+    $allEntries = @(Read-RepositoryList -Path $listPath)
+    if ($allEntries.Count -eq 0) { throw "La lista no tiene repositorios: $listPath" }
+    $entries = $allEntries
+    if ($RepositorySelection) {
+        $selected = @(Read-RepositoryList -Path $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RepositorySelection) | ForEach-Object { Get-RepositoryKey $_.Repository })
+        $entries = @($allEntries | Where-Object { (Get-RepositoryKey $_.Repository) -in $selected })
+        if ($entries.Count -eq 0) { throw "Ningún repositorio elegido está en la lista: $RepositorySelection" }
+    }
 
     $listStarted = Get-Date
     if ($VerifyOnly) {
@@ -999,6 +1193,7 @@ if ($RepositoryList) {
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     $script:LogFile = Join-Path $listReportDir ("list_{0}_{1}.log" -f $stamp, $(if ($VerifyOnly) { 'verify' } else { 'backup' }))
     Write-Log -Message ("Lista: {0} ({1} repositorios). Destino: {2}" -f $listPath, $entries.Count, $Destination)
+    if ($entries.Count -lt $allEntries.Count) { Write-Log -Message "Se procesan $($entries.Count) de los $($allEntries.Count) repositorios de la lista; los demás no se eligieron en esta ejecución." }
 
     # Avisos antes de empezar. No cambian qué se respalda ni el código de salida.
     $byFolder = @{}
@@ -1018,10 +1213,10 @@ if ($RepositoryList) {
     if ($lastReport) {
         # Los planeados, no solo los procesados: la vez anterior pudo cortarse.
         $before = if ($lastReport.Planned) { @($lastReport.Planned) } else { @($lastReport.Repositories | ForEach-Object { $_.Repository }) }
-        $now = @($entries | ForEach-Object { $_.Repository })
+        $now = @($allEntries | ForEach-Object { $_.Repository })
         foreach ($gone in @($before | Where-Object { $_ -and $_ -notin $now })) { Write-Log -Level WARN -Message "Ya no está en la lista (su backup se conserva, pero no se actualiza): $gone" }
         foreach ($new in @($now | Where-Object { $_ -notin $before })) { Write-Log -Message "Nuevo en la lista: $new" }
-        if ($lastReport.PSObject.Properties['ExitCode'] -and $null -eq $lastReport.ExitCode) { Write-Log -Level WARN -Message "La vez anterior la lista se cortó: se habían procesado $(@($lastReport.Repositories).Count) de $(@($before).Count)." }
+        if ($lastReport.PSObject.Properties['ExitCode'] -and $null -eq $lastReport.ExitCode) { Write-Log -Level WARN -Message "La vez anterior la lista se cortó: se habían procesado $(@($lastReport.Repositories).Count) de $(@($before).Count - @($lastReport.NotSelected | Where-Object { $_ }).Count)." }
     }
 
     $listReportPath = Join-Path $listReportDir ("list_{0}{1}.json" -f $stamp, $(if ($VerifyOnly) { '_verify' } else { '' }))
@@ -1096,12 +1291,6 @@ if ($RepositoryList) {
 # -----------------------------------------------------------------------------
 # 1. IDENTIFICAR REPOSITORIO Y PREPARAR CARPETAS
 # -----------------------------------------------------------------------------
-$ProvidersScript = Join-Path $PSScriptRoot 'BackupProviders.ps1'
-if (-not (Test-Path -LiteralPath $ProvidersScript -PathType Leaf)) {
-    throw "No se encontró BackupProviders.ps1 junto al script: $ProvidersScript"
-}
-. $ProvidersScript
-
 # -VerifyOnly trabaja sin red: no consulta la plataforma para detectarla.
 $script:Source = Resolve-BackupSource -Repository $Repository -Owner $Owner -Repo $Repo -Provider $Provider -ServerUrl $ServerUrl -Offline:$VerifyOnly -BackupRoot $Destination
 $Owner = $script:Source.Namespace

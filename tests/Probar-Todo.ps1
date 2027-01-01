@@ -14,7 +14,8 @@
 #
 #   1. Corte y reanudación de descargas, sin internet (Test-Reanudacion.ps1).
 #   2. Un repositorio real bajado dos veces: de corrido y cortado varias veces.
-#      Compara el SHA256 de cada archivo y el contenido de Git.
+#      Compara el SHA256 de cada archivo y el contenido de Git. También la consulta
+#      previa (último release y último commit).
 #   3. Force push en un repositorio local: no se tiene que perder nada.
 #   4. La ventana real, manejada sola.
 #
@@ -115,6 +116,16 @@ if ($Window) {
         $t = $global:WT
         try {
             if ((Get-Date) -gt $t.Limit) { throw 'La ventana tardó demasiado.' }
+            if ($t.Running -and (Get-Variable btnAccept -ErrorAction SilentlyContinue)) {
+                # Está abierta la ventana para elegir qué bajar.
+                if (-not $state.Done) { return }
+                $item = $listRepos.Items[0]
+                if ($t.Step -eq 0) { Write-WindowResult ($listRepos.Items.Count -eq 1 -and $item.Checked -and $item.Tag.LastCommit -and $btnAccept.Enabled) "ventana para elegir, sin backup: $($lblInfo.Text) Último commit: $($item.Tag.LastCommit). $($item.Tag.Detail)" }
+                if ($t.Step -eq 2) { Write-WindowResult ($item.Checked -and $item.Tag.Status -eq 'CHANGED') "ventana para elegir, después del force push: $($item.Tag.Detail)" }
+                if ($t.Step -eq 3) { Write-WindowResult (-not $item.Checked -and -not $btnAccept.Enabled -and $item.Tag.Status -eq 'UP_TO_DATE') "ventana para elegir, sin cambios: $($item.Tag.Detail), sin marcar"; $btnAll.PerformClick() }
+                $btnAccept.PerformClick()
+                return
+            }
             if (-not $btnBackup.Enabled) { return }
             if ($t.Running) {
                 $t.Running = $false
@@ -324,12 +335,19 @@ function Test-GitHubBudget {
         $limit = (Invoke-RestMethod -Uri 'https://api.github.com/rate_limit' -TimeoutSec 60).resources.core
     }
     catch { Write-Skipped "no se pudo consultar GitHub: $($_.Exception.Message)"; return $false }
-    $needed = 4 * $releases.Count + 18
+    $needed = 4 * $releases.Count + 20
     Write-Line "  $name tiene $($releases.Count) releases. Hacen falta unas $needed consultas a GitHub y te quedan $($limit.remaining)."
     if ($limit.remaining -ge $needed) { return $true }
     $reset = ([datetime]'1970-01-01').AddSeconds([double]$limit.reset).ToLocalTime().ToString('HH:mm')
     Write-Skipped "GitHub limita las consultas por hora y no alcanzan. Volvé a abrir PROBAR.cmd después de las $reset."
     return $false
+}
+
+function Get-Preview([string[]]$Urls, [string]$Destination, [hashtable]$Options) {
+    # La consulta previa, con una lista. Devuelve una fila por repositorio.
+    $file = Join-Path $script:WorkDir 'consulta.txt'
+    [IO.File]::WriteAllLines($file, $Urls)
+    return @(& (Join-Path $Root 'Backup-GitHub.ps1') -RepositoryList $file -Destination $Destination -Preview @Options)
 }
 
 function Test-CutBackup([string]$Destination, [string[]]$Arguments, $Reference) {
@@ -392,6 +410,14 @@ function Test-RealRepository {
 
     Write-Line '  Descarga de corrido...'
     Assert-Backup ($common + @('-Destination', $one)) 'descarga de corrido'
+    $options = @{ Provider = $Provider }
+    if ($ServerUrl) { $options.ServerUrl = $ServerUrl }
+    $before = Get-Snapshot $one
+    $rows = @(Get-Preview @($Repository, ($Repository.TrimEnd('/') -replace '[^/]+$', 'no-existe-prueba-ghb')) $one $options)
+    $newest = @(Get-Content -LiteralPath (Join-Path (Get-BackupDir $one) 'releases-index.json') -Raw -Encoding UTF8 | ConvertFrom-Json | ForEach-Object { $_ })[-1]
+    Assert-That ($rows.Count -eq 2 -and $rows[0].LastRelease -like "$($newest.tag_name)*" -and $rows[0].LastCommit -and $rows[0].Status -eq 'UP_TO_DATE') "consulta previa: último release $($rows[0].LastRelease) ($($rows[0].ReleaseDate)), último commit $($rows[0].LastCommit). $($rows[0].Detail)"
+    Assert-That ($rows[1].Status -eq 'ERROR') "consulta previa de un repositorio que no existe: $($rows[1].Detail)"
+    Assert-That (@(Compare-Map $before (Get-Snapshot $one)).Count -eq 0) 'la consulta previa no cambió nada en la carpeta del backup'
     $a = Get-FileHashes $one
     if ($a.Count -eq 0) { Assert-That $false 'la descarga de corrido trajo archivos'; return }
 
@@ -448,7 +474,10 @@ function Test-ForcePush {
     $destination = Join-Path $dir 'con espacio'
     $backup = @('-Repository', $LocalUrl, '-Provider', 'Git', '-Destination', $destination, '-RetryCount', '1')
     Assert-Backup $backup 'primer backup'
+    $same = @(Get-Preview $LocalUrl $destination @{ Provider = 'Git' })[0]
     Invoke-ForcePush $dir 'reescrita'
+    $changed = @(Get-Preview $LocalUrl $destination @{ Provider = 'Git' })[0]
+    Assert-That ($same.Status -eq 'UP_TO_DATE' -and $changed.Status -eq 'CHANGED') "consulta previa, antes del force push: $($same.Detail). Después: $($changed.Detail)"
     Assert-Backup $backup 'backup después de reescribir main, mover un tag y borrar la rama año'
 
     $base = Get-BackupDir $destination

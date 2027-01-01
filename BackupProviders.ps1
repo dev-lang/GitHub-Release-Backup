@@ -412,3 +412,29 @@ function Get-SourceReleases {
     # Sin coma: el llamador envuelve con @(), así 0, 1 o N releases quedan como arreglo.
     return ($releases | Sort-Object { $_.SortDate })
 }
+
+function Get-RecentReleases {
+    # Los diez releases más nuevos, con una consulta; el último publicado queda al
+    # final. GitHub los ordena por la fecha del commit, que puede no coincidir.
+    param([Parameter(Mandatory = $true)]$Source)
+    $query = if ($Source.Provider -eq 'Gitea') { 'limit=10' } else { 'per_page=10' }
+    $response = Invoke-RestMethod -Uri "$($Source.ApiBase)/releases?$query" -Headers $Source.Headers @script:WebLimits
+    $converter = "ConvertFrom-$($Source.Provider)Release"
+    return ($response | ForEach-Object { $_ } | Where-Object { $null -ne $_ } | ForEach-Object { & $converter $_ } | Sort-Object { $_.SortDate })
+}
+
+function Get-ReleaseFingerprint {
+    # Identidad de los archivos publicados en un release, para saber si cambiaron.
+    param([Parameter(Mandatory = $true)]$Raw)
+    $files = if ($Raw.assets.PSObject.Properties['links']) { @($Raw.assets.links) } else { @($Raw.assets) }
+    return (@($files | Where-Object { $_ } | ForEach-Object { '{0}|{1}|{2}' -f $_.id, $_.name, $_.size } | Sort-Object) -join "`n")
+}
+
+function Get-LatestCommitDate {
+    # Fecha del último commit de la rama principal, por la API. Solo se usa si no hay Git.
+    param([Parameter(Mandatory = $true)]$Source)
+    $path = switch ($Source.Provider) { 'GitHub' { 'commits?per_page=1' } 'Gitea' { 'commits?limit=1' } 'GitLab' { 'repository/commits?per_page=1' } default { throw 'hace falta Git instalado.' } }
+    $commit = @(Invoke-RestMethod -Uri "$($Source.ApiBase)/$path" -Headers $Source.Headers @script:WebLimits | ForEach-Object { $_ })[0]
+    if ($commit.committed_date) { return $commit.committed_date }
+    return $commit.commit.committer.date
+}
