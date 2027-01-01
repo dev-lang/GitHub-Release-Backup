@@ -38,6 +38,7 @@ Platform-specific code lives in `BackupProviders.ps1`; downloads, verification, 
 - Compares release assets against the platform's SHA256 digest when it provides one (GitHub does; GitLab and Gitea/Forgejo do not, so those files are checked against the previous manifest).
 - Generates a SHA256 manifest and a JSON execution report.
 - Provides a local verification mode to detect missing or modified backup files.
+- Compares an existing backup with what is published now, without downloading or changing anything.
 - Backs up a list of repositories (TXT or CSV) in one run, continuing when one fails, with a global report.
 - Never loses history on a force push: when a branch or tag is rewritten or deleted on the server, the previous version is kept in the same mirror and bundle, and you are told about it.
 - Shows the latest release and the last commit of each repository before starting, to choose what to download.
@@ -61,7 +62,8 @@ Double-click `Backup-GitHub-GUI.cmd` (or run `Backup-GitHub-GUI.ps1`) to open a 
 - Choose the platform, or leave it on automatic detection.
 - Choose the destination folder.
 - Set the Git mirror/bundle, new time-stamped copy and retry options.
-- Run a backup or verify an existing one, and follow the live output.
+- Choose what to download from the latest release and last commit of each repository.
+- Run a backup, verify an existing one or compare it with the server, and follow the live output.
 - Cancel a running backup and open the backup folder.
 
 The interface runs `Backup-GitHub.ps1` in a separate PowerShell process, so it does exactly what the command line does and the window stays responsive. Keep all `.ps1` and `.cmd` files in the same folder. Each run's output is also saved to `logs\gui_YYYYMMDD_HHMMSS_<mode>_<owner>_<repo>.log` next to the scripts (or in `%LOCALAPPDATA%\GitHub-Release-Backup\logs` if that folder is not writable); use **Abrir registro (.log)** to open it. The last values used are saved in `%APPDATA%\GitHub-Release-Backup\gui-settings.json`.
@@ -227,6 +229,24 @@ When the backup contains a Git bundle, `-VerifyOnly` also runs `git bundle verif
 
 Verification never writes to the backup folder, so it also works on read-only media. Its log goes to `logs\verify_YYYYMMDD_HHMMSS_<repo>.log` next to the scripts (or to `%LOCALAPPDATA%\GitHub-Release-Backup\logs`), and the test restore uses the Windows temporary folder. If there is not enough space there, the restore is skipped with a warning and the bundle is checked by its SHA256; set the `TEMP` variable to another drive to run it.
 
+### Compare an existing backup with the server
+
+```powershell
+.\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -Compare
+```
+
+`-Compare` (**Comparar con el servidor** in the graphical interface) checks what is published now against what is already downloaded, file by file for every release, and every branch and tag. It downloads nothing and never writes to the backup folder; its log goes next to the scripts, like the one of `-VerifyOnly`. It uses about two API requests per repository.
+
+Each item is reported as equal, `DISTINTO` (changed on the server), `FALTA` (published, but not in the backup), `DAÑADO` (the local file changed or disappeared since it was downloaded) or `SOLO EN TU BACKUP` (no longer published). The exit code is `0` if the backup has everything that is published, `2` if there are differences and `1` if the comparison could not be completed. Items that exist only in the backup do not count as a difference.
+
+What can be compared depends on what the platform publishes, and the log says which one was used for each file:
+
+- SHA256, when GitHub publishes it: an exact comparison.
+- Size and asset ID otherwise. GitLab does not report the size.
+- Generated source archives have no published data at all: they are only checked against the manifest.
+
+Use `-VerifyOnly` to check the backup without a connection, including the test restore of the Git bundle.
+
 ### Restore a repository from the bundle
 
 ```powershell
@@ -296,6 +316,7 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 - [x] Optional time-stamped copies that keep earlier backups untouched.
 - [x] Rewritten or deleted branches and tags are kept, with a notice.
 - [x] Latest release and last commit of each repository before downloading, to choose which ones.
+- [x] Comparison of an existing backup with the server.
 - [ ] Optional GitHub Actions integration.
 
 ## License

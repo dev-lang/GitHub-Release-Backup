@@ -393,6 +393,9 @@ $btnBackup.AutoSize = $true
 $btnVerify = New-Object System.Windows.Forms.Button
 $btnVerify.Text = 'Verificar backup'
 $btnVerify.AutoSize = $true
+$btnCompare = New-Object System.Windows.Forms.Button
+$btnCompare.Text = 'Comparar con el servidor'
+$btnCompare.AutoSize = $true
 $btnCancel = New-Object System.Windows.Forms.Button
 $btnCancel.Text = 'Cancelar'
 $btnCancel.AutoSize = $true
@@ -404,7 +407,7 @@ $btnOpenLog = New-Object System.Windows.Forms.Button
 $btnOpenLog.Text = 'Abrir registro (.log)'
 $btnOpenLog.AutoSize = $true
 $btnOpenLog.Enabled = $false
-$buttons.Controls.AddRange(@($btnBackup, $btnVerify, $btnCancel, $btnOpen, $btnOpenLog))
+$buttons.Controls.AddRange(@($btnBackup, $btnVerify, $btnCompare, $btnCancel, $btnOpen, $btnOpenLog))
 $layout.Controls.Add($buttons, 0, 5)
 $layout.SetColumnSpan($buttons, 3)
 
@@ -447,7 +450,7 @@ function Set-Status([string]$Text, [System.Drawing.Color]$Color) {
 }
 
 function Set-Running([bool]$Running) {
-    foreach ($control in @($txtRepo, $txtList, $btnList, $btnListClear, $txtDest, $btnBrowse, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $numRetry, $numDelay, $btnBackup, $btnVerify)) {
+    foreach ($control in @($txtRepo, $txtList, $btnList, $btnListClear, $txtDest, $btnBrowse, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $numRetry, $numDelay, $btnBackup, $btnVerify, $btnCompare)) {
         $control.Enabled = -not $Running
     }
     $btnCancel.Enabled = $Running
@@ -673,7 +676,10 @@ function Start-Run([string]$Mode) {
     $selectedProvider = Get-SelectedProvider
     if ($selectedProvider -ne 'Auto') { $parameters.Provider = $selectedProvider }
     $switches = @()
-    if ($Mode -eq 'Verify') {
+    if ($Mode -eq 'Compare') {
+        $switches += 'Compare'
+    }
+    elseif ($Mode -eq 'Verify') {
         $switches += 'VerifyOnly'
     }
     else {
@@ -690,6 +696,7 @@ function Start-Run([string]$Mode) {
     $script:LastBackupFolder = $null
     $script:LastRunRoot = $null
     $script:HistoryRewritten = $false
+    $script:CompareResult = $null
     $script:LastRunWasList = [bool]$inputValues.List
     $runLabel = if ($inputValues.PastedCount -gt 0) { '{0} repositorios pegados' -f $inputValues.PastedCount } elseif ($inputValues.List) { 'lista ' + [IO.Path]::GetFileName($inputValues.List) } else { '{0}/{1}' -f $inputValues.Repo.Owner, $inputValues.Repo.Repo }
     $runFileLabel = if ($inputValues.PastedCount -gt 0) { 'lista_pegada' } elseif ($inputValues.List) { 'lista_' + [IO.Path]::GetFileNameWithoutExtension($inputValues.List) } else { '{0}_{1}' -f $inputValues.Repo.Owner, $inputValues.Repo.Repo }
@@ -697,7 +704,7 @@ function Start-Run([string]$Mode) {
     $txtLog.Clear()
     $script:LogFilePath = New-GuiLogPath -Mode $Mode -RepoName $runFileLabel
     $btnOpenLog.Enabled = [bool]$script:LogFilePath
-    $title = if ($Mode -eq 'Verify') { 'Verificando' } else { 'Backup de' }
+    $title = switch ($Mode) { 'Verify' { 'Verificando' } 'Compare' { 'Comparando con el servidor' } default { 'Backup de' } }
     Add-LogLine ("=== {0} {1} en {2} ===" -f $title, $runLabel, $inputValues.Destination)
 
     try {
@@ -713,7 +720,7 @@ function Start-Run([string]$Mode) {
 
     $script:CurrentMode = $Mode
     Set-Running $true
-    Set-Status ($(if ($Mode -eq 'Verify') { 'Verificando backup...' } else { 'Haciendo backup...' })) ([System.Drawing.SystemColors]::ControlText)
+    Set-Status ($(switch ($Mode) { 'Verify' { 'Verificando backup...' } 'Compare' { 'Comparando con el servidor...' } default { 'Haciendo backup...' } })) ([System.Drawing.SystemColors]::ControlText)
     $timer.Start()
 }
 
@@ -756,7 +763,15 @@ function Complete-Run {
         return
     }
 
-    switch ($exitCode) {
+    if ($script:CurrentMode -eq 'Compare' -and $script:CompareResult) {
+        # Verde, todo igual; naranja, el servidor tiene otra cosa; rojo, hay algo dañado o no se pudo.
+        $color = if ($exitCode -eq 0) { [System.Drawing.Color]::ForestGreen }
+            elseif ($exitCode -eq 2 -and $script:CompareResult -notmatch 'dañados: [1-9]') { [System.Drawing.Color]::DarkOrange }
+            else { [System.Drawing.Color]::Firebrick }
+        $result = $script:CompareResult.Substring(0, 1).ToUpper() + $script:CompareResult.Substring(1)
+        Set-Status $(if ($exitCode -eq 0) { $result } else { "$result Mirá el detalle en el registro." }) $color
+    }
+    else { switch ($exitCode) {
         0 {
             if ($script:HistoryRewritten) {
                 Set-Status 'Backup completo. Alguien reescribió o borró historia en el servidor: la versión anterior quedó conservada (ver HISTORIA-REESCRITA.txt).' ([System.Drawing.Color]::DarkOrange)
@@ -772,7 +787,7 @@ function Complete-Run {
         default {
             Set-Status ("Terminó con errores (código {0}). Revisá el registro." -f $exitCode) ([System.Drawing.Color]::Firebrick)
         }
-    }
+    } }
     Add-LogLine ("=== Fin (código de salida {0}) {1:yyyy-MM-dd HH:mm:ss} ===" -f $exitCode, (Get-Date))
     Add-LogFileHint
 }
@@ -786,6 +801,7 @@ $timer.Add_Tick({
             if (-not $line.IsError -and $line.Text -match '\[INFO\] Destino: (.+)$') { $script:LastBackupFolder = $Matches[1].Trim() }
             if (-not $line.IsError -and $line.Text -match '\[INFO\] Carpeta de esta copia: (.+)$') { $script:LastRunRoot = $Matches[1].Trim() }
             if (-not $line.IsError -and $line.Text -match 'HISTORIA REESCRITA') { $script:HistoryRewritten = $true }
+            if (-not $line.IsError -and $line.Text -match '\] Resultado: (.+)$') { $script:CompareResult = $Matches[1] }
             if ($line.IsError) { Add-LogLine ('[stderr] ' + $line.Text) } else { Add-LogLine $line.Text }
         }
         if ($result.Finished) { Complete-Run }
@@ -827,6 +843,7 @@ $btnListClear.Add_Click({ $txtList.Text = '' })
 
 $btnBackup.Add_Click({ Start-Run 'Backup' })
 $btnVerify.Add_Click({ Start-Run 'Verify' })
+$btnCompare.Add_Click({ Start-Run 'Compare' })
 
 $btnCancel.Add_Click({
     # "No" es el botón por defecto: un Enter o un espacio sin querer no cancela.
@@ -886,6 +903,7 @@ $form.Add_FormClosing({
 $script:Cancelled = $false
 $script:IsRunning = $false
 $script:HistoryRewritten = $false
+$script:CompareResult = $null
 $script:LastLogFilePath = $null
 $script:LastBackupFolder = $null
 $script:LastRunRoot = $null

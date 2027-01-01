@@ -16,6 +16,7 @@
 #   2. Un repositorio real bajado dos veces: de corrido y cortado varias veces.
 #      Compara el SHA256 de cada archivo y el contenido de Git. También la consulta
 #      previa (último release y último commit).
+#      Y la comparación con el servidor, con un archivo dañado y otro borrado a propósito.
 #   3. Force push en un repositorio local: no se tiene que perder nada.
 #   4. La ventana real, manejada sola.
 #
@@ -136,6 +137,8 @@ if ($Window) {
                     1 { Write-WindowResult ($status -like 'Verificación correcta*' -and $color -eq 'ForestGreen') "botón Verificar: $status" }
                     2 { Write-WindowResult ($status -like '*reescribió o borró historia*' -and $color -eq 'DarkOrange') "aviso naranja después de un force push: $status" }
                     3 { Write-WindowResult ($status -eq 'Backup completado sin errores.' -and $color -eq 'ForestGreen') "otra vez, sin cambios en el servidor: $status" }
+                    4 { Write-WindowResult ($status -like 'Tu backup tiene todo lo publicado*' -and $color -eq 'ForestGreen') "botón Comparar con el servidor: $status" }
+                    5 { Write-WindowResult ($status -like 'Hay diferencias*' -and $color -eq 'DarkOrange') "botón Comparar, después de otro force push: $status" }
                 }
                 if ($color -eq 'Firebrick') { Write-WindowResult $false ("registro de la ventana:`n" + $txtLog.Text).Replace("`n", ' / ') }
                 $t.Step++
@@ -145,16 +148,16 @@ if ($Window) {
                 $cmbProvider.SelectedIndex = [array]::IndexOf(@($cmbProvider.Items | ForEach-Object { ([string]$_).Substring(0, 5) }), 'Git g')
                 $txtDest.Text = $t.Dest
             }
-            if ($t.Step -eq 2) { Invoke-ForcePush $t.Server 'ventana' }
-            if ($t.Step -ge 4) {
+            if ($t.Step -in @(2, 5)) { Invoke-ForcePush $t.Server "ventana $($t.Step)" }
+            if ($t.Step -ge 6) {
                 $global:WindowTimer.Stop()
-                Write-WindowResult ($txtLog.Text -match '(?m)^=== Fin \(código de salida 0\) \d{4}-\d\d-\d\d \d\d:\d\d:\d\d ===') 'el registro de la ventana cierra con fecha y hora'
+                Write-WindowResult ($txtLog.Text -match '(?m)^=== Fin \(código de salida \d\) \d{4}-\d\d-\d\d \d\d:\d\d:\d\d ===') 'el registro de la ventana cierra con fecha y hora'
                 Write-WindowResult $true 'FIN'
                 $form.Close()
                 return
             }
             $t.Running = $true
-            if ($t.Step -eq 1) { $btnVerify.PerformClick() } else { $btnBackup.PerformClick() }
+            switch ($t.Step) { 1 { $btnVerify.PerformClick() } { $_ -ge 4 } { $btnCompare.PerformClick() } default { $btnBackup.PerformClick() } }
         }
         catch {
             $global:WindowTimer.Stop()
@@ -248,6 +251,21 @@ function Invoke-Backup([string[]]$Arguments, [int]$Minutes = 40) {
     return $process
 }
 
+function Assert-Compare([string[]]$Arguments, [string]$Destination, [int]$Expected, [string[]]$Mentions, [string]$Message) {
+    # Comparar con el servidor: código y líneas esperadas, sin tocar la carpeta.
+    $before = Get-Snapshot $Destination
+    $process = Invoke-Backup ($Arguments + '-Compare')
+    $text = $process.OutText.Result -replace ([string][char]27 + '\[[0-9;?]*[A-Za-z]'), ''
+    # Sin los acentos ni la ñ: según la consola, pueden llegar con otra codificación.
+    $plain = $text -replace '[^\x00-\x7F]+', '?'
+    $absent = @($Mentions | Where-Object { -not $plain.Contains(($_ -replace '[^\x00-\x7F]+', '?')) })
+    $result = if ($text -match '\] Resultado: (.+)') { $Matches[1].Trim() } else { 'sin resultado' }
+    $ok = $process.ExitCode -eq $Expected -and $absent.Count -eq 0
+    Assert-That $ok "$Message (código $($process.ExitCode)): $result"
+    if (-not $ok) { foreach ($line in @($absent | ForEach-Object { "          no apareció: $_" }) + (Get-Problem $process)) { Write-Line $line } }
+    Assert-That (@(Compare-Map $before (Get-Snapshot $Destination)).Count -eq 0) "$Message`: no cambió nada en la carpeta"
+}
+
 function Assert-Backup([string[]]$Arguments, [string]$Message) {
     $process = Invoke-Backup $Arguments
     Assert-That ($process.ExitCode -eq 0) "$Message (código $($process.ExitCode))"
@@ -335,7 +353,7 @@ function Test-GitHubBudget {
         $limit = (Invoke-RestMethod -Uri 'https://api.github.com/rate_limit' -TimeoutSec 60).resources.core
     }
     catch { Write-Skipped "no se pudo consultar GitHub: $($_.Exception.Message)"; return $false }
-    $needed = 4 * $releases.Count + 20
+    $needed = 4 * $releases.Count + 24
     Write-Line "  $name tiene $($releases.Count) releases. Hacen falta unas $needed consultas a GitHub y te quedan $($limit.remaining)."
     if ($limit.remaining -ge $needed) { return $true }
     $reset = ([datetime]'1970-01-01').AddSeconds([double]$limit.reset).ToLocalTime().ToString('HH:mm')
@@ -462,6 +480,16 @@ function Test-RealRepository {
     foreach ($item in @(@('de corrido', $one), @('cortada', $two))) {
         Assert-VerifyOnly ($common + @('-Destination', $item[1])) $item[1] "Verificar, $($item[0])"
     }
+
+    # Comparar con el servidor: primero tal cual, y después con un archivo dañado y otro borrado a propósito.
+    Assert-Compare ($common + @('-Destination', $one)) $one 0 @('tu backup tiene todo lo publicado') 'Comparar con el servidor'
+    $assets = @($a.Keys | Where-Object { $_ -match '[\\/]assets[\\/]' } | Sort-Object)
+    $releases = Join-Path (Get-BackupDir $one) 'releases'
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $releases $assets[0]))
+    $bytes[0] = $bytes[0] -bxor 1
+    [IO.File]::WriteAllBytes((Join-Path $releases $assets[0]), $bytes)
+    Remove-Item -LiteralPath (Join-Path $releases $assets[-1]) -Force
+    Assert-Compare ($common + @('-Destination', $one)) $one 2 @("DAÑADO: $(Join-Path 'releases' $assets[0])", "FALTA: $(Join-Path 'releases' $assets[-1])", 'faltan: 1; dañados: 1') 'Comparar, con un archivo dañado y otro borrado a propósito'
 }
 
 # -----------------------------------------------------------------------------
@@ -478,7 +506,9 @@ function Test-ForcePush {
     Invoke-ForcePush $dir 'reescrita'
     $changed = @(Get-Preview $LocalUrl $destination @{ Provider = 'Git' })[0]
     Assert-That ($same.Status -eq 'UP_TO_DATE' -and $changed.Status -eq 'CHANGED') "consulta previa, antes del force push: $($same.Detail). Después: $($changed.Detail)"
+    Assert-Compare $backup $destination 2 @('DISTINTO: rama main', 'DISTINTO: tag v1', 'SOLO EN TU BACKUP (ya no está publicado): rama año') 'Comparar después del force push, antes de actualizar'
     Assert-Backup $backup 'backup después de reescribir main, mover un tag y borrar la rama año'
+    Assert-Compare $backup $destination 0 @() 'Comparar después de actualizar'
 
     $base = Get-BackupDir $destination
     $notePath = Join-Path $base 'HISTORIA-REESCRITA.txt'

@@ -14,6 +14,8 @@ param(
     [string]$RepositorySelection,
     # Muestra el último release y el último commit de cada repositorio, y termina. No descarga ni escribe nada.
     [switch]$Preview,
+    # Compara lo que está publicado ahora con lo ya descargado. No descarga ni escribe en la carpeta del backup.
+    [switch]$Compare,
     # Crea una carpeta nueva DDMMYYYYHHMMSSmmm dentro del destino para esta copia.
     [switch]$Snapshot,
     [ValidateRange(1, 10)][int]$RetryCount = 5,
@@ -959,19 +961,158 @@ function New-ListReport {
     return [PSCustomObject]@{
         List = $listPath
         Destination = $Destination
-        Mode = $(if ($VerifyOnly) { 'VerifyOnly' } else { 'Backup' })
+        Mode = $(if ($VerifyOnly) { 'VerifyOnly' } elseif ($Compare) { 'Compare' } else { 'Backup' })
         StartedAt = $listStarted.ToString('o')
         FinishedAt = (Get-Date).ToString('o')
         Total = $listResults.Count
         Ok = @($listResults | Where-Object { $_.Status -eq 'OK' }).Count
         Failed = @($listResults | Where-Object { $_.Status -eq 'FAILED' }).Count
         VerifyFailed = @($listResults | Where-Object { $_.Status -eq 'VERIFY_FAILED' }).Count
+        Different = @($listResults | Where-Object { $_.Status -eq 'DIFFERENT' }).Count
         HistoryRewritten = @($listResults | Where-Object { $_.HistoryRewrites -gt 0 }).Count
         ExitCode = $ExitCode
         Repositories = @($listResults)
         Planned = @($allEntries | ForEach-Object { $_.Repository })
         NotSelected = @($allEntries | Where-Object { $entries -notcontains $_ } | ForEach-Object { $_.Repository })
     }
+}
+
+# -----------------------------------------------------------------------------
+# COMPARACIÓN CON EL SERVIDOR (-Compare)
+# Todo lo publicado ahora contra lo descargado: cada archivo de cada release, y cada
+# rama y tag. Solo lee. Lo que el servidor no informa (el hash del código fuente, por
+# ejemplo) se compara contra el manifiesto, y el resumen lo cuenta aparte.
+# -----------------------------------------------------------------------------
+function Compare-WithServer {
+    # Devuelve $true si hay diferencias.
+    $count = @{ Published = 0; Identity = 0; Manifest = 0; Changed = 0; Missing = 0; Damaged = 0; Extra = 0 }
+    $seen = @{}
+    if ($resumed -gt 0) { Write-Log -Level WARN -Message 'El último backup quedó cortado: puede faltar lo que no llegó a bajar.' }
+
+    # Hash local contra el que quedó anotado al descargar. $true si el archivo está sano.
+    $isIntact = {
+        param($Path, $Relative, $Hash)
+        if (-not $PreviousManifest.ContainsKey($Relative) -or $PreviousManifest[$Relative].SHA256 -eq $Hash) { return $true }
+        $count.Damaged++
+        Write-Log -Level ERROR -Message "DAÑADO: $Relative cambió en tu disco desde que se descargó."
+        return $false
+    }
+
+    $releases = @(Get-SourceReleases -Source $script:Source)
+    if ($script:Source.Provider -ne 'Git') { Write-Log -Message "Releases publicados: $($releases.Count)" }
+    $map = Get-ReleaseFolderMap -Releases $releases
+    foreach ($release in $releases) {
+        $folder = Join-Path $ReleaseDir $map[[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$release.TagName))].Name
+        $items = @($release.Assets | Where-Object { $_.Url -match '^https?://' } | ForEach-Object { [PSCustomObject]@{ Path = (Join-Path (Join-Path $folder 'assets') $_.Name); Item = $_; IsSource = $false } })
+        $items += @($release.Sources | Where-Object { $_.Url -match '^https?://' } | ForEach-Object { [PSCustomObject]@{ Path = (Join-Path $folder $_.FileName); Item = $_; IsSource = $true } })
+        if (-not (Test-Path -LiteralPath $folder)) { Write-Log -Level WARN -Message "Release $($release.TagName): está publicado y no está en tu backup." }
+        foreach ($entry in $items) {
+            $item = $entry.Item
+            $relative = $entry.Path.Substring($BaseDir.Length + 1)
+            $seen[$relative] = $true
+            if (-not (Test-Path -LiteralPath $entry.Path -PathType Leaf)) {
+                if ($item.Optional) { Write-Log -Message "No está (es un link opcional, puede no ser un archivo): $relative"; continue }
+                $count.Missing++
+                Write-Log -Level WARN -Message "FALTA: $relative"
+                continue
+            }
+            $hash = Get-Sha256 -Path $entry.Path
+            if (-not $entry.IsSource -and $item.Digest -and $hash -eq $item.Digest) {
+                $count.Published++
+                Write-Log -Level SUCCESS -Message "IGUAL (SHA256 publicado): $relative"
+                continue
+            }
+            if (-not (& $isIntact $entry.Path $relative $hash)) { continue }
+            $row = $PreviousManifest[$relative]
+            # Qué dato del servidor hay para comparar. GitLab no informa el tamaño; los
+            # backups de versiones viejas no guardaron el identificador.
+            $basis = @()
+            if (-not $entry.IsSource -and $null -ne $item.Size) { $basis += 'tamaño' }
+            if (-not $entry.IsSource -and $row -and $row.AssetId -and $item.Id) { $basis += 'identificador' }
+            if ($row -and $basis.Count -eq 0 -and -not $item.Digest) {
+                $count.Manifest++
+                Write-Log -Level SUCCESS -Message "SIN CAMBIOS desde la descarga (el servidor no informa nada para comparar): $relative"
+                continue
+            }
+            $length = (Get-Item -LiteralPath $entry.Path).Length
+            $why = if ($item.Digest) { "el SHA256 publicado ahora es $($item.Digest)" }
+                elseif ($null -ne $item.Size -and [long]$item.Size -ne $length) { "en el servidor pesa $($item.Size) bytes y en tu backup, $length" }
+                elseif ($basis -contains 'identificador' -and [string]$row.AssetId -ne [string]$item.Id) { 'lo volvieron a subir con el mismo nombre' }
+                elseif (-not $row) { 'no figura en tu manifiesto' }
+            if ($why) {
+                $count.Changed++
+                Write-Log -Level WARN -Message "DISTINTO: $relative ($why)"
+            }
+            else {
+                $count.Identity++
+                Write-Log -Level SUCCESS -Message "IGUAL ($($basis -join ' e ')): $relative"
+            }
+        }
+    }
+
+    # Lo que figura en el manifiesto y el servidor ya no publica. También se revisa que esté sano.
+    foreach ($relative in @($PreviousManifest.Keys | Sort-Object)) {
+        if ($seen.ContainsKey($relative)) { continue }
+        $path = Join-Path $BaseDir $relative
+        $isInfo = (Split-Path -Leaf $relative) -eq 'release-info.json' -or $relative -eq "$Repo.bundle"
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            $count.Damaged++
+            Write-Log -Level ERROR -Message "DAÑADO: $relative figura en tu manifiesto y no está en el disco."
+        }
+        elseif ((& $isIntact $path $relative (Get-Sha256 -Path $path)) -and -not $isInfo) {
+            $count.Extra++
+            Write-Log -Level WARN -Message "SOLO EN TU BACKUP (ya no está publicado): $relative"
+        }
+    }
+
+    $gitText = Compare-GitWithServer -Count $count
+
+    $equal = $count.Published + $count.Identity
+    $total = $count.Changed + $count.Missing + $count.Damaged
+    Write-Log -Message "Archivos iguales: $equal ($($count.Published) por el SHA256 publicado, $($count.Identity) por tamaño o identificador). Sin datos del servidor, revisados solo contra tu manifiesto: $($count.Manifest). $gitText"
+    $extraText = if ($count.Extra) { " Solo en tu backup, porque ya no se publica: $($count.Extra)." } else { '' }
+    if ($total -eq 0) { Write-Log -Level SUCCESS -Message "Resultado: tu backup tiene todo lo publicado.$extraText" }
+    else { Write-Log -Level $(if ($count.Damaged) { 'ERROR' } else { 'WARN' }) -Message "Resultado: hay diferencias. Distintos: $($count.Changed); faltan: $($count.Missing); dañados: $($count.Damaged).$extraText" }
+    return ($total -gt 0)
+}
+
+function Compare-GitWithServer {
+    # Ramas y tags del servidor contra los del bundle (o del mirror, si no hay bundle).
+    param([Parameter(Mandatory=$true)][hashtable]$Count)
+    $hasBundle = Test-Path -LiteralPath $BundlePath -PathType Leaf
+    $hasMirror = Test-Path -LiteralPath (Join-Path $MirrorDir 'HEAD')
+    if ($SkipGitMirror) { return 'Git no se comparó (-SkipGitMirror).' }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Write-Log -Level WARN -Message 'Git no está instalado: no se comparan las ramas ni los tags.'; return 'Git no se comparó.' }
+    $remote = Invoke-GitCapture -Arguments @('ls-remote', '--', $script:Source.CloneUrl)
+    if ($remote.ExitCode -ne 0) { throw "No se pudieron consultar las ramas y los tags: $($remote.Output)" }
+    $server = ConvertTo-RefMap -Lines @($remote.Lines | ForEach-Object { $_ -replace "`t", ' ' } | Where-Object { $_ -notlike '*^{}' })
+    if (-not $hasBundle -and -not $hasMirror) {
+        if ($server.Count -eq 0) { return 'El repositorio no tiene historia Git.' }
+        Write-Log -Level WARN -Message 'Tu backup no incluye Git: se hizo con "Omitir Git mirror y bundle".'
+        return 'Tu backup no incluye Git.'
+    }
+    $local = if ($hasBundle) { Invoke-GitCapture -Arguments @('bundle', 'list-heads', $BundlePath) } else { Invoke-GitCapture -Arguments @('--git-dir', $MirrorDir, 'for-each-ref', '--format=%(objectname) %(refname)') }
+    if ($local.ExitCode -ne 0) {
+        $Count.Damaged++
+        Write-Log -Level ERROR -Message "DAÑADO: no se pueden leer las ramas y los tags de tu backup. $($local.Output)"
+        return 'Git no se pudo comparar.'
+    }
+    $mine = ConvertTo-RefMap -Lines $local.Lines
+
+    $same = 0; $other = 0
+    foreach ($name in @(@($server.Keys) + @($mine.Keys) | Sort-Object -Unique -CaseSensitive)) {
+        if ($name.StartsWith($script:ArchivePrefix)) { continue }
+        $isMain = $name -cmatch '^refs/(heads|tags)/'
+        $there = $server.ContainsKey($name); $here = $mine.ContainsKey($name)
+        if ($there -and $here -and $server[$name] -ceq $mine[$name]) { if ($isMain) { $same++ }; continue }
+        # Las referencias de pull requests cambian todo el tiempo: se informan, no cuentan.
+        if (-not $isMain) { $other++; continue }
+        $label = ($name -creplace '^refs/heads/', 'rama ') -creplace '^refs/tags/', 'tag '
+        if (-not $here) { $Count.Missing++; Write-Log -Level WARN -Message "FALTA: $label" }
+        elseif (-not $there) { $Count.Extra++; Write-Log -Level WARN -Message "SOLO EN TU BACKUP (ya no está publicado): $label" }
+        else { $Count.Changed++; Write-Log -Level WARN -Message "DISTINTO: $label (en el servidor $($server[$name].Substring(0, 12)), en tu backup $($mine[$name].Substring(0, 12)))" }
+    }
+    return "Ramas y tags iguales: $same.$(if ($other) { " Pull requests y similares con cambios: $other (no cuentan como diferencia)." })"
 }
 
 # -----------------------------------------------------------------------------
@@ -1138,8 +1279,12 @@ if (-not (Test-Path -LiteralPath $ProvidersScript -PathType Leaf)) {
 }
 . $ProvidersScript
 
+if (@($Preview, $VerifyOnly, $Compare | Where-Object { $_ }).Count -gt 1) { throw 'Usá uno solo de estos modos: -Preview, -VerifyOnly o -Compare.' }
+# Verificar y comparar no crean ni cambian nada en la carpeta del backup.
+$ReadOnlyMode = $VerifyOnly -or $Compare
+$ReadOnlyName = if ($Compare) { 'compare' } else { 'verify' }
+
 if ($Preview) {
-    if ($VerifyOnly) { throw 'Usá -Preview o -VerifyOnly, no los dos.' }
     # Es una consulta rápida: si un servidor no contesta, no se lo espera cinco minutos.
     $script:NetworkTimeout = 30
     foreach ($limit in @($script:WebLimits.Keys)) { $script:WebLimits[$limit] = 30 }
@@ -1155,8 +1300,8 @@ if ($Preview) {
 }
 
 if ($Snapshot) {
-    if ($VerifyOnly) {
-        throw '-Snapshot no se puede usar con -VerifyOnly. Para verificar una copia, indicá su carpeta en -Destination.'
+    if ($ReadOnlyMode) {
+        throw '-Snapshot no se puede usar con -VerifyOnly ni con -Compare. Para revisar una copia, indicá su carpeta en -Destination.'
     }
     # Una carpeta por copia: un force push posterior en el repositorio no toca
     # las copias anteriores. Formato pedido: día, mes, año, hora, minutos,
@@ -1182,16 +1327,16 @@ if ($RepositoryList) {
     }
 
     $listStarted = Get-Date
-    if ($VerifyOnly) {
+    if ($ReadOnlyMode) {
         $listReportDir = Get-VerifyLogDir
-        if (-not $listReportDir) { throw 'No hay ninguna carpeta donde escribir el reporte de la verificación.' }
+        if (-not $listReportDir) { throw 'No hay ninguna carpeta donde escribir el reporte.' }
     }
     else {
         $listReportDir = Join-Path $Destination 'list-reports'
         New-Item -ItemType Directory -Force -Path $listReportDir | Out-Null
     }
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-    $script:LogFile = Join-Path $listReportDir ("list_{0}_{1}.log" -f $stamp, $(if ($VerifyOnly) { 'verify' } else { 'backup' }))
+    $script:LogFile = Join-Path $listReportDir ("list_{0}_{1}.log" -f $stamp, $(if ($ReadOnlyMode) { $ReadOnlyName } else { 'backup' }))
     Write-Log -Message ("Lista: {0} ({1} repositorios). Destino: {2}" -f $listPath, $entries.Count, $Destination)
     if ($entries.Count -lt $allEntries.Count) { Write-Log -Message "Se procesan $($entries.Count) de los $($allEntries.Count) repositorios de la lista; los demás no se eligieron en esta ejecución." }
 
@@ -1204,7 +1349,7 @@ if ($RepositoryList) {
         else { $byFolder[$folderName] = $entry.Repository }
     }
     $lastReport = $null
-    if (-not $VerifyOnly) {
+    if (-not $ReadOnlyMode) {
         foreach ($file in @(Get-ChildItem -LiteralPath $listReportDir -Filter 'list_*.json' -File | Sort-Object Name -Descending)) {
             try { $candidate = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { continue }
             if ($candidate.List -eq $listPath -and $candidate.Mode -eq 'Backup') { $lastReport = $candidate; break }
@@ -1219,7 +1364,7 @@ if ($RepositoryList) {
         if ($lastReport.PSObject.Properties['ExitCode'] -and $null -eq $lastReport.ExitCode) { Write-Log -Level WARN -Message "La vez anterior la lista se cortó: se habían procesado $(@($lastReport.Repositories).Count) de $(@($before).Count - @($lastReport.NotSelected | Where-Object { $_ }).Count)." }
     }
 
-    $listReportPath = Join-Path $listReportDir ("list_{0}{1}.json" -f $stamp, $(if ($VerifyOnly) { '_verify' } else { '' }))
+    $listReportPath = Join-Path $listReportDir ("list_{0}{1}.json" -f $stamp, $(if ($ReadOnlyMode) { "_$ReadOnlyName" } else { '' }))
     $listResults = @()
     $i = 0
     foreach ($entry in $entries) {
@@ -1238,6 +1383,7 @@ if ($RepositoryList) {
         if ($entryServer) { $childArgs.ServerUrl = $entryServer }
         if ($SkipGitMirror) { $childArgs.SkipGitMirror = $true }
         if ($VerifyOnly) { $childArgs.VerifyOnly = $true }
+        if ($Compare) { $childArgs.Compare = $true }
 
         $entryStarted = Get-Date
         $message = ''
@@ -1253,7 +1399,7 @@ if ($RepositoryList) {
             $message = $_.Exception.Message
             Write-Log -Level ERROR -Message ("{0}: {1}" -f $entry.Repository, $message)
         }
-        $status = switch ($code) { 0 { 'OK' } 2 { 'VERIFY_FAILED' } default { 'FAILED' } }
+        $status = switch ($code) { 0 { 'OK' } 2 { if ($Compare) { 'DIFFERENT' } else { 'VERIFY_FAILED' } } default { 'FAILED' } }
         $listResults += [PSCustomObject]@{
             Repository = $entry.Repository
             Provider = $entryProvider
@@ -1269,20 +1415,23 @@ if ($RepositoryList) {
     }
 
     $failed = @($listResults | Where-Object { $_.Status -eq 'FAILED' })
-    $verifyFailed = @($listResults | Where-Object { $_.Status -eq 'VERIFY_FAILED' })
+    $verifyFailed = @($listResults | Where-Object { $_.Status -in @('VERIFY_FAILED', 'DIFFERENT') })
     $listExit = if ($failed.Count -gt 0) { 1 } elseif ($verifyFailed.Count -gt 0) { 2 } else { 0 }
     $listReport = New-ListReport -ExitCode $listExit
     Save-JsonFile -Object $listReport -Path $listReportPath -Depth 6
 
     Write-Log -Message '===== Resumen de la lista ====='
     foreach ($result in $listResults) {
-        $level = switch ($result.Status) { 'OK' { 'SUCCESS' } default { 'ERROR' } }
+        $level = switch ($result.Status) { 'OK' { 'SUCCESS' } 'DIFFERENT' { 'WARN' } default { 'ERROR' } }
         $note = ''
         if ($result.HistoryRewrites -gt 0) {
             $note = "  <- HISTORIA REESCRITA: $($result.HistoryRewrites) ramas o tags, versión anterior conservada"
             if ($level -eq 'SUCCESS') { $level = 'WARN' }
         }
         Write-Log -Level $level -Message ("{0}  {1} (código {2}){3}" -f $result.Status.PadRight(13), $result.Repository, $result.ExitCode, $note)
+    }
+    if ($Compare) {
+        Write-Log -Level $(if ($listExit) { 'WARN' } else { 'SUCCESS' }) -Message ("Resultado: de {0} repositorios, {1} iguales al servidor, {2} con diferencias{3}." -f $listReport.Total, $listReport.Ok, $listReport.Different, $(if ($listReport.Failed) { " y $($listReport.Failed) que no se pudieron comparar" } else { '' }))
     }
     Write-Log -Message ("Total: {0}; correctos: {1}; con errores: {2}; verificación con errores: {3}. Reporte: {4}" -f $listReport.Total, $listReport.Ok, $listReport.Failed, $listReport.VerifyFailed, $listReportPath)
     Exit-Backup $listExit "lista terminada: $($listReport.Ok) de $($listReport.Total) repositorios correctos"
@@ -1296,7 +1445,7 @@ $script:Source = Resolve-BackupSource -Repository $Repository -Owner $Owner -Rep
 $Owner = $script:Source.Namespace
 $Repo = $script:Source.Name
 
-if ($script:Source.Provider -eq 'Git' -and -not $VerifyOnly) {
+if ($script:Source.Provider -eq 'Git' -and -not $ReadOnlyMode) {
     # Un repositorio Git genérico solo tiene mirror y bundle.
     if ($SkipGitMirror) { throw 'Con un repositorio Git genérico no hay releases: -SkipGitMirror dejaría el backup vacío.' }
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Para un repositorio Git genérico hace falta Git instalado.' }
@@ -1317,10 +1466,9 @@ $script:RetryCount = $RetryCount
 $script:RetryDelaySeconds = $RetryDelaySeconds
 $script:Headers = $script:Source.Headers
 
-if ($VerifyOnly) {
-    # Verificar no crea ni cambia nada en la carpeta del backup.
+if ($ReadOnlyMode) {
     $verifyLogDir = Get-VerifyLogDir
-    $script:LogFile = if ($verifyLogDir) { Join-Path $verifyLogDir ("verify_{0}_{1}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), $Repo) } else { $null }
+    $script:LogFile = if ($verifyLogDir) { Join-Path $verifyLogDir ("{0}_{1}_{2}.log" -f $ReadOnlyName, (Get-Date -Format 'yyyyMMdd_HHmmss'), $Repo) } else { $null }
 }
 else {
     New-Item -ItemType Directory -Force -Path $ReleaseDir, $LogDir, $MetadataDir | Out-Null
@@ -1419,15 +1567,20 @@ if ($VerifyOnly) {
     Exit-Backup 0 'verificación correcta'
 }
 
+if ($Compare -and -not (Test-Path -LiteralPath $ManifestPath)) {
+    Write-Log -Level ERROR -Message "Resultado: no hay un backup para comparar en $BaseDir."
+    Exit-Backup 2 'no hay manifiesto para comparar'
+}
+
 # Una sola ejecución por carpeta: dos a la vez se borran los .partial entre sí.
-# Windows suelta el archivo solo si el proceso muere.
-try {
+# Windows suelta el archivo solo si el proceso muere. Comparar solo lee.
+if (-not $Compare) { try {
     $script:RunLock = New-Object IO.FileStream((Join-Path $MetadataDir '.backup.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
 }
 catch {
     Write-Log -Level ERROR -Message "No se puede usar la carpeta ${BaseDir}: hay otro backup en curso ahí, o no se puede escribir. $($_.Exception.Message)"
     Exit-Backup 1 'la carpeta está en uso por otra ejecución'
-}
+} }
 
 # -----------------------------------------------------------------------------
 # 2b. LA CARPETA NO DEBE SER DE OTRO REPOSITORIO
@@ -1452,6 +1605,20 @@ foreach ($previousReportPath in @((Join-Path $MetadataDir 'backup-report.json'),
             Exit-Backup 1 'la carpeta es de otro repositorio'
         }
     }
+}
+
+# -----------------------------------------------------------------------------
+# 2c. MODO COMPARACIÓN CON EL SERVIDOR
+# -----------------------------------------------------------------------------
+if ($Compare) {
+    try { $difference = Compare-WithServer }
+    catch {
+        Write-Log -Level ERROR -Message "Resultado: no se pudo comparar. $($_.Exception.Message)"
+        Exit-Backup 1 'no se pudo comparar con el servidor'
+    }
+    if ($script:LogFile) { Write-Log -Message "Log (fuera del backup): $($script:LogFile)" }
+    if ($difference) { Exit-Backup 2 'hay diferencias con el servidor' }
+    Exit-Backup 0 'el backup tiene todo lo publicado'
 }
 
 Start-RunState
