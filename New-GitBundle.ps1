@@ -26,8 +26,16 @@ function Invoke-Git {
     # the first one aborts the script, even on success (git writes progress and
     # "is okay" messages to stderr). Only the exit code decides success here.
     $ErrorActionPreference = 'Continue'
-    $output = @(& git @Arguments 2>&1)
-    $exitCode = $LASTEXITCODE
+    # Nombres de ramas y tags en UTF-8, sin depender de la página de códigos.
+    $previousEncoding = $null
+    try { $previousEncoding = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
+    try {
+        $output = @(& git -c core.longpaths=true @Arguments 2>&1)
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        if ($previousEncoding) { try { [Console]::OutputEncoding = $previousEncoding } catch { } }
+    }
 
     if ($exitCode -ne 0) {
         $details = ($output | ForEach-Object { [string]$_ }) -join [Environment]::NewLine
@@ -77,9 +85,59 @@ function Test-BundleRestore {
     }
 }
 
+function Assert-ContainsPreviousBundle {
+    # Compuerta: el bundle nuevo tiene que contener TODO lo del anterior, por nombre
+    # y por commit. Cada referencia anterior debe estar igual, conservada como
+    # refs/respaldo/<tipo>/<nombre>/<oid12>, o como antecesora de la misma rama.
+    # Es independiente del código que conserva la historia: si ese código falla,
+    # el bundle anterior queda intacto.
+    param([string[]]$PreviousHeads, [string[]]$NewHeads)
+
+    $archive = 'refs/respaldo/'
+    $exact = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
+    # Las conservadas llevan el commit en el nombre: en Windows, Feature y feature
+    # con el mismo commit comparten archivo y quedan con una sola grafía.
+    $kept = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in $NewHeads) {
+        $oid, $name = ([string]$line) -split ' ', 2
+        $exact[$name] = $oid
+        if ($name.StartsWith($archive)) { [void]$kept.Add("$name $oid") }
+    }
+
+    $missing = @()
+    foreach ($line in $PreviousHeads) {
+        $oid, $name = ([string]$line) -split ' ', 2
+        if (-not $name -or -not $name.StartsWith('refs/')) { continue }
+        if ($exact.ContainsKey($name) -and $exact[$name] -ceq $oid) { continue }
+        if ($name.StartsWith($archive)) {
+            if ($kept.Contains("$name $oid")) { continue }
+        }
+        else {
+            if ($kept.Contains(($archive + $name.Substring(5) + '/' + $oid.Substring(0, 12) + ' ' + $oid))) { continue }
+            if ($exact.ContainsKey($name) -and -not $name.StartsWith('refs/tags/')) {
+                $isAncestor = $true
+                try { Invoke-Git -Arguments @('-C', $MirrorPath, 'merge-base', '--is-ancestor', $oid, $exact[$name]) -Operation 'Comparación con el bundle anterior' | Out-Null }
+                catch { $isAncestor = $false }
+                if ($isAncestor) { continue }
+            }
+        }
+        $missing += "$name ($($oid.Substring(0, 12)))"
+    }
+    if ($missing.Count -gt 0) {
+        throw ("El bundle nuevo no contiene {0} referencias del anterior, así que no lo reemplaza. Faltan: {1}" -f $missing.Count, ((@($missing) | Select-Object -First 5) -join ', '))
+    }
+}
+
 function Get-Sha256 {
     param([Parameter(Mandatory = $true)][string]$Path)
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Save-Report {
+    # Primero a un temporal: un corte no deja el reporte a medio escribir.
+    param([Parameter(Mandatory = $true)]$Object)
+    $Object | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath "$ReportPath.partial" -Encoding UTF8
+    Move-Item -LiteralPath "$ReportPath.partial" -Destination $ReportPath -Force
 }
 
 $startedAt = Get-Date
@@ -123,13 +181,21 @@ try {
             References = @()
             Message = 'El repositorio no contiene referencias; no hay historial que empaquetar.'
         }
-        $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $ReportPath -Encoding UTF8
+        Save-Report -Object $report
         Write-Host "Sin referencias Git; se omite el bundle para $Repository." -ForegroundColor Yellow
         return
     }
 
-    if (Test-Path -LiteralPath $temporaryBundle) {
-        Remove-Item -LiteralPath $temporaryBundle -Force
+    # Restauraciones de prueba que dejó una corrida cortada (también las que hacía
+    # -VerifyOnly en versiones anteriores).
+    foreach ($pattern in @('.bundle-restore-*', '.bundle-verify-*')) {
+        Get-ChildItem -LiteralPath (Split-Path -Parent $BundlePath) -Directory -Force -Filter $pattern -ErrorAction SilentlyContinue |
+            Where-Object { ((Get-Date) - $_.LastWriteTime).TotalHours -gt 24 } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    # Restos de una corrida cortada. Sin borrar el .lock, git no vuelve a crear el bundle.
+    foreach ($leftover in @($temporaryBundle, "$temporaryBundle.lock")) {
+        if (Test-Path -LiteralPath $leftover) { Remove-Item -LiteralPath $leftover -Force }
     }
 
     # --all includes all refs (branches, tags and other advertised refs).
@@ -152,6 +218,12 @@ try {
     }
 
     $restoredRefs = Test-BundleRestore -Path $temporaryBundle -ExpectedHeads $bundleHeads
+
+    if (Test-Path -LiteralPath $BundlePath -PathType Leaf) {
+        # Si el anterior no se puede leer, esto corta con error y no se lo reemplaza.
+        $previousHeads = @(Invoke-Git -Arguments @('bundle', 'list-heads', $BundlePath) -Operation 'Lectura del bundle anterior')
+        Assert-ContainsPreviousBundle -PreviousHeads $previousHeads -NewHeads $bundleHeads
+    }
 
     $hash = Get-Sha256 -Path $temporaryBundle
     $size = (Get-Item -LiteralPath $temporaryBundle).Length
@@ -203,13 +275,13 @@ try {
         Message = 'Bundle creado, verificado, restaurado en prueba y promovido correctamente.'
     }
 
-    $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $ReportPath -Encoding UTF8
+    Save-Report -Object $report
     Write-Host "Bundle creado y verificado: $BundlePath" -ForegroundColor Green
     Write-Host "SHA256: $finalHash"
 }
 catch {
-    if (Test-Path -LiteralPath $temporaryBundle) {
-        Remove-Item -LiteralPath $temporaryBundle -Force -ErrorAction SilentlyContinue
+    foreach ($leftover in @($temporaryBundle, "$temporaryBundle.lock")) {
+        if (Test-Path -LiteralPath $leftover) { Remove-Item -LiteralPath $leftover -Force -ErrorAction SilentlyContinue }
     }
     # If the new bundle was already promoted but a later check failed, remove it
     # so it never stands in for a validated copy, then restore the previous one.
@@ -229,6 +301,6 @@ catch {
         Error = $_.Exception.Message
     }
     # Writing the report must not hide the original error (e.g. disk full).
-    try { $failureReport | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $ReportPath -Encoding UTF8 } catch { }
+    try { Save-Report -Object $failureReport } catch { }
     throw
 }

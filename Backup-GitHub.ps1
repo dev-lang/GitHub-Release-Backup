@@ -20,6 +20,15 @@ $ErrorActionPreference = 'Stop'
 # The progress bar of Invoke-WebRequest slows downloads heavily in Windows
 # PowerShell 5.1 and floods redirected output; the log already reports progress.
 $ProgressPreference = 'SilentlyContinue'
+# Sin esto, un servidor que deja de responder cuelga el backup para siempre.
+# TimeoutSec cubre la espera de la respuesta, no la duración de la descarga. El corte
+# a mitad del archivo lo detecta Windows PowerShell 5.1 solo (300 s); PowerShell 7.4
+# o posterior necesita OperationTimeoutSeconds.
+$script:NetworkTimeout = 300
+$script:WebLimits = @{ TimeoutSec = $script:NetworkTimeout }
+if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey('OperationTimeoutSeconds')) { $script:WebLimits.OperationTimeoutSeconds = $script:NetworkTimeout }
+# El límite de GitHub sin token se renueva cada hora: se espera lo que pida el servidor hasta este tope.
+$script:MaxServerWait = 3900
 $script:StartedAt = Get-Date
 $script:Failures = New-Object System.Collections.Generic.List[object]
 $script:Results = New-Object System.Collections.Generic.List[object]
@@ -31,7 +40,14 @@ function Write-Log {
     )
 
     $line = "{0} [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
-    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 }
+    if ($script:LogFile) {
+        # Un antivirus o un visor puede tener el log tomado un instante: no poder
+        # escribir una línea no debe cortar el backup.
+        for ($try = 1; $try -le 3; $try++) {
+            try { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8; break }
+            catch { if ($try -eq 3) { Write-Host "No se pudo escribir en el log: $($_.Exception.Message)" -ForegroundColor Yellow } else { Start-Sleep -Milliseconds 100 } }
+        }
+    }
 
     switch ($Level) {
         'ERROR'   { Write-Host $line -ForegroundColor Red }
@@ -39,6 +55,78 @@ function Write-Log {
         'SUCCESS' { Write-Host $line -ForegroundColor Green }
         'DEBUG'   { Write-Host $line -ForegroundColor DarkGray }
         default   { Write-Host $line }
+    }
+}
+
+function Move-FileAtomic {
+    # Move-Item -Force borra el destino y después mueve: un corte en el medio deja
+    # sin archivo. Replace lo hace en un solo paso. Algunos NAS no lo admiten: ahí
+    # se usa Move-Item, como antes.
+    param([Parameter(Mandatory=$true)][string]$Source, [Parameter(Mandatory=$true)][string]$Destination)
+    if (Test-Path -LiteralPath $Destination -PathType Leaf) {
+        try { [IO.File]::Replace($Source, $Destination, [NullString]::Value); return } catch {}
+    }
+    Move-Item -LiteralPath $Source -Destination $Destination -Force | Out-Null
+}
+
+function Save-JsonFile {
+    # Primero a un temporal: un corte no deja el archivo a medio escribir.
+    param([Parameter(Mandatory=$true)]$Object, [Parameter(Mandatory=$true)][string]$Path, [int]$Depth = 10)
+    ConvertTo-Json -InputObject $Object -Depth $Depth | Set-Content -LiteralPath "$Path.partial" -Encoding UTF8
+    Move-FileAtomic -Source "$Path.partial" -Destination $Path
+}
+
+function Set-LastItem {
+    # En qué está el backup. Queda en run-state.json por si el proceso muere sin aviso.
+    param([string]$Item)
+    $script:LastItem = $Item
+    if (-not $script:RunState) { return }
+    $script:RunState.LastItem = $Item
+    $script:RunState.UpdatedAt = (Get-Date).ToString('o')
+    try { Save-JsonFile -Object $script:RunState -Path $RunStatePath } catch {}
+}
+
+function Start-RunState {
+    # Cierra el log de una ejecución anterior que murió sin poder hacerlo (corte de
+    # luz, taskkill) y deja registrada la actual.
+    if (Test-Path -LiteralPath $RunStatePath) {
+        try { $previous = Get-Content -LiteralPath $RunStatePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $previous = $null }
+        if ($previous -and $previous.Status -eq 'RUNNING') {
+            Write-Log -Level WARN -Message "La ejecución anterior se cortó sin cerrar. Último ítem: $($previous.LastItem)."
+            $oldLog = Join-Path $LogDir ([string]$previous.Log)
+            if ($previous.Log -and (Test-Path -LiteralPath $oldLog -PathType Leaf)) {
+                try { Add-Content -LiteralPath $oldLog -Encoding UTF8 -Value ("{0} [WARN] FIN. Código: ninguno; motivo: el proceso se cortó sin aviso (línea agregada por la ejecución siguiente); último ítem: {1}; última actividad: {2}." -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $previous.LastItem, ([datetime]$previous.UpdatedAt).ToString('yyyy-MM-dd HH:mm:ss')) } catch {}
+            }
+        }
+    }
+    $script:RunState = [PSCustomObject]@{
+        Repository = $script:Source.FullPath; Server = $script:Source.Server; Status = 'RUNNING'
+        StartedAt = $script:StartedAt.ToString('o'); UpdatedAt = (Get-Date).ToString('o'); FinishedAt = $null
+        ExitCode = $null; Reason = $null; LastItem = $null; ProcessId = $PID; Log = (Split-Path -Leaf $script:LogFile)
+    }
+    Set-LastItem 'inicio'
+}
+
+function Exit-Backup {
+    param([int]$Code, [string]$Reason)
+    $script:ExitCode = $Code
+    $script:ExitReason = $Reason
+    exit $Code
+}
+
+function Write-RunClosure {
+    # Última línea del log, pase lo que pase. Se llama desde finally: también con Ctrl+C.
+    if (-not $script:LogFile) { return }
+    $code = if ($null -ne $script:ExitCode) { $script:ExitCode } else { 'ninguno' }
+    $reason = if ($script:ExitReason) { $script:ExitReason } else { 'interrumpido (Ctrl+C o cierre de la consola)' }
+    $item = if ($script:LastItem) { $script:LastItem } else { 'ninguno' }
+    try { Write-Log -Message ('FIN. Código: {0}; motivo: {1}; último ítem: {2}; duración: {3:hh\:mm\:ss}.' -f $code, $reason, $item, ((Get-Date) - $script:StartedAt)) } catch {}
+    if ($script:RunState) {
+        $script:RunState.Status = if ($null -eq $script:ExitCode) { 'INTERRUPTED' } elseif ($script:ExitCode -eq 0) { 'COMPLETED' } else { 'FAILED' }
+        $script:RunState.FinishedAt = (Get-Date).ToString('o')
+        $script:RunState.ExitCode = $script:ExitCode
+        $script:RunState.Reason = $reason
+        try { Save-JsonFile -Object $script:RunState -Path $RunStatePath } catch {}
     }
 }
 
@@ -52,26 +140,38 @@ function Get-HttpStatusCode {
     return $null
 }
 
+function Get-ResponseHeader {
+    # Windows PowerShell 5.1 y PowerShell 7 exponen los encabezados con tipos distintos.
+    param([System.Exception]$Exception, [Parameter(Mandatory=$true)][string]$Name)
+    try {
+        $headers = $Exception.Response.Headers
+        if ($headers -is [System.Collections.Specialized.NameValueCollection]) { return $headers[$Name] }
+        $values = $null
+        if ($headers -and $headers.TryGetValues($Name, [ref]$values)) { return [string]@($values)[0] }
+    } catch {}
+    return $null
+}
+
 function Get-RetryAfterSeconds {
+    # Segundos que pide esperar el servidor, o $null si no lo indica.
     param([System.Exception]$Exception)
     try {
-        $value = $Exception.Response.Headers['Retry-After']
+        $value = Get-ResponseHeader -Exception $Exception -Name 'Retry-After'
         if ($value) {
             $seconds = 0
-            if ([int]::TryParse([string]$value, [ref]$seconds)) {
-                return [Math]::Max(1, [Math]::Min(300, $seconds))
-            }
+            if ([int]::TryParse([string]$value, [ref]$seconds)) { return [Math]::Max(1, $seconds) }
             $retryDate = [DateTimeOffset]::MinValue
             if ([DateTimeOffset]::TryParse([string]$value, [ref]$retryDate)) {
-                return [Math]::Max(1, [Math]::Min(300, [int][Math]::Ceiling(($retryDate.LocalDateTime - (Get-Date)).TotalSeconds)))
+                return [Math]::Max(1, [int][Math]::Ceiling(($retryDate.LocalDateTime - (Get-Date)).TotalSeconds))
             }
         }
-        $reset = $Exception.Response.Headers['X-RateLimit-Reset']
-        if ($reset) {
-            $resetEpoch = 0
+        # GitHub manda X-RateLimit-Reset en todas las respuestas: solo importa si no quedan pedidos.
+        $reset = Get-ResponseHeader -Exception $Exception -Name 'X-RateLimit-Reset'
+        if ($reset -and (Get-ResponseHeader -Exception $Exception -Name 'X-RateLimit-Remaining') -eq '0') {
+            $resetEpoch = [long]0
             if ([long]::TryParse([string]$reset, [ref]$resetEpoch)) {
                 $resetAt = [DateTimeOffset]::FromUnixTimeSeconds($resetEpoch).LocalDateTime
-                return [Math]::Max(1, [Math]::Min(300, [int][Math]::Ceiling(($resetAt - (Get-Date)).TotalSeconds)))
+                return [Math]::Max(1, [int][Math]::Ceiling(($resetAt - (Get-Date)).TotalSeconds))
             }
         }
     } catch {}
@@ -93,7 +193,7 @@ function Invoke-WithRetry {
             $isRateLimit = $false
             if ($status -eq 403) {
                 $isRateLimit = ($_.Exception.Message -match 'rate limit')
-                try { if ($_.Exception.Response.Headers['X-RateLimit-Remaining'] -eq '0' -or $_.Exception.Response.Headers['Retry-After']) { $isRateLimit = $true } } catch {}
+                if ((Get-ResponseHeader -Exception $_.Exception -Name 'X-RateLimit-Remaining') -eq '0' -or (Get-ResponseHeader -Exception $_.Exception -Name 'Retry-After')) { $isRateLimit = $true }
             }
             $nonRetryable = ($status -in @(400, 401, 404, 422)) -or ($status -eq 403 -and -not $isRateLimit)
             if ($nonRetryable -or $attempt -ge $script:RetryCount) {
@@ -101,7 +201,11 @@ function Invoke-WithRetry {
             }
 
             $wait = Get-RetryAfterSeconds -Exception $_.Exception
-            if (-not $wait) {
+            if ($wait -gt $script:MaxServerWait) {
+                throw ("El servidor pide esperar {0} minutos, más que el máximo ({1}). Repetí el backup más tarde: sigue donde quedó. {2}" -f [Math]::Ceiling($wait / 60), [Math]::Ceiling($script:MaxServerWait / 60), $_.Exception.Message)
+            }
+            if ($wait) { $wait += (Get-Random -Minimum 1 -Maximum 6) }
+            else {
                 $wait = [Math]::Min(60, $script:RetryDelaySeconds * [Math]::Pow(2, ($attempt - 1)))
                 $wait += (Get-Random -Minimum 0 -Maximum 3)
             }
@@ -126,14 +230,376 @@ function Invoke-GitCapture {
     # credenciales falla en lugar de dejar el backup esperando.
     $previousPrompt = $env:GIT_TERMINAL_PROMPT
     $env:GIT_TERMINAL_PROMPT = '0'
+    # Git corta si pasa ese tiempo sin recibir nada; se respeta lo que ya tenga configurado el usuario.
+    if (-not $env:GIT_HTTP_LOW_SPEED_LIMIT) { $env:GIT_HTTP_LOW_SPEED_LIMIT = '1' }
+    if (-not $env:GIT_HTTP_LOW_SPEED_TIME) { $env:GIT_HTTP_LOW_SPEED_TIME = [string]$script:NetworkTimeout }
+    # Git escribe los nombres de ramas y tags en UTF-8; la consola de Windows usa
+    # otra página de códigos. Se cambia solo durante la llamada (sin BOM).
+    $previousEncoding = $null
+    try { $previousEncoding = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
     try {
-        $output = @(& git @Arguments 2>&1 | ForEach-Object { [string]$_ })
+        $raw = @(& git @Arguments 2>&1)
         $code = $LASTEXITCODE
     }
     finally {
+        if ($previousEncoding) { try { [Console]::OutputEncoding = $previousEncoding } catch { } }
         if ($null -eq $previousPrompt) { Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue } else { $env:GIT_TERMINAL_PROMPT = $previousPrompt }
     }
-    return [PSCustomObject]@{ ExitCode = $code; Output = ($output -join ' ') }
+    return [PSCustomObject]@{
+        ExitCode = $code
+        Output   = (@($raw | ForEach-Object { [string]$_ }) -join ' ')
+        Lines    = @($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ })
+    }
+}
+
+# -----------------------------------------------------------------------------
+# HISTORIA CONSERVADA
+# Cuando el servidor reescribe o borra una rama o un tag (force push), la versión
+# anterior se guarda en el mismo mirror como refs/respaldo/<tipo>/<nombre>/<oid12>
+# y entra en el mismo bundle. "Lo anterior" sale de dos lados: el bundle ya
+# guardado y el mirror tal como estaba antes de actualizarlo.
+# -----------------------------------------------------------------------------
+$script:ArchivePrefix = 'refs/respaldo/'
+$script:PendingPrefix = 'refs/respaldo/_pendiente/'
+# Se agrega a Server en backup-report.json. Las versiones del script que no saben
+# conservar la historia ven "otro servidor" y se niegan a tocar la carpeta.
+$script:FormatMark = ' [formato 2: actualizá el script]'
+$script:HistoryRewrites = New-Object System.Collections.Generic.List[object]
+$script:OtherRefsKept = 0
+
+function Invoke-MirrorGit {
+    # Comando de git sobre el mirror. Falla cerrado: cualquier error corta el paso,
+    # nunca se confunde con "no había nada". La limpieza automática (gc) queda
+    # apagada acá porque puede borrar un commit reemplazado en la misma actualización.
+    param([Parameter(Mandatory=$true)][string[]]$Arguments, [string]$Operation = 'Git')
+    $result = Invoke-GitCapture -Arguments (@('-C', $MirrorDir, '-c', 'core.longpaths=true', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false') + $Arguments)
+    if ($result.ExitCode -ne 0) { throw ("{0}: git terminó con código {1}. {2}" -f $Operation, $result.ExitCode, $result.Output) }
+    return $result
+}
+
+function Assert-GitVersion {
+    # El refspec negativo que protege lo conservado existe desde Git 2.29.
+    $version = (Invoke-GitCapture -Arguments @('--version')).Output
+    if ($version -notmatch '(\d+)\.(\d+)') { throw "No se pudo leer la versión de Git: $version" }
+    if (([int]$Matches[1] -lt 2) -or ([int]$Matches[1] -eq 2 -and [int]$Matches[2] -lt 29)) {
+        throw "Hace falta Git 2.29 o posterior y hay '$version'. Actualizalo desde https://git-scm.com. No se tocaron el mirror ni el bundle."
+    }
+}
+
+function ConvertTo-RefMap {
+    # Líneas "oid refname" -> diccionario nombre => oid, que distingue mayúsculas.
+    param([string[]]$Lines)
+    $map = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
+    foreach ($line in $Lines) {
+        $parts = ([string]$line) -split ' ', 2
+        if ($parts.Count -eq 2 -and $parts[0] -match '^[0-9a-f]{40,64}$' -and $parts[1].StartsWith('refs/')) { $map[$parts[1]] = $parts[0] }
+    }
+    return $map
+}
+
+function Get-MirrorRefMap {
+    $result = Invoke-MirrorGit -Operation 'Lectura de referencias del mirror' -Arguments @('for-each-ref', '--format=%(objectname) %(refname)')
+    return (ConvertTo-RefMap -Lines $result.Lines)
+}
+
+function Get-ArchiveRefName {
+    param([string]$Name, [string]$Oid, [string]$Prefix = $script:ArchivePrefix)
+    return $Prefix + $Name.Substring(5) + '/' + $Oid.Substring(0, 12)
+}
+
+function Add-MirrorRef {
+    # Nueva referencia a un commit que ya está en el mirror. Va de a una y por
+    # argumentos: en la práctica son pocas, y "git fetch ." o la entrada estándar
+    # traen problemas en carpetas de red y con la codificación de PowerShell 5.1.
+    param($Refs, [string]$Operation)
+    foreach ($ref in $Refs) { Invoke-MirrorGit -Operation $Operation -Arguments @('update-ref', $ref.Target, $ref.Oid) | Out-Null }
+}
+
+function Copy-RefFromBundle {
+    # Trae referencias del bundle anterior con otro nombre, junto con sus objetos si
+    # el mirror ya no los tiene. Por tandas, para no pasar el límite de la línea de
+    # comandos de Windows.
+    param($Refs, [string]$Operation)
+    $batch = New-Object System.Collections.Generic.List[string]
+    $length = 0
+    for ($i = 0; $i -le $Refs.Count; $i++) {
+        if ($batch.Count -gt 0 -and ($i -eq $Refs.Count -or $length -gt 16000)) {
+            Invoke-MirrorGit -Operation $Operation -Arguments (@('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', $BundlePath) + $batch.ToArray()) | Out-Null
+            $batch.Clear(); $length = 0
+        }
+        if ($i -lt $Refs.Count) {
+            $spec = '+{0}:{1}' -f $Refs[$i].Source, $Refs[$i].Target
+            $batch.Add($spec); $length += $spec.Length + 3
+        }
+    }
+}
+
+function Remove-StaleGitLock {
+    # Un corte (Cancelar, apagado) en medio de git puede dejar archivos .lock que
+    # traban todas las corridas siguientes. En un disco de esta PC, si no hay ningún
+    # git corriendo, son restos. En una carpeta de red puede estar usándolos otra
+    # PC: ahí se espera a que tengan 10 minutos (git los usa segundos).
+    param([Parameter(Mandatory=$true)][string]$Mirror)
+    $onlyThisPc = $false
+    try {
+        $root = [IO.Path]::GetPathRoot($Mirror)
+        $onlyThisPc = -not $root.StartsWith('\\') -and ((New-Object System.IO.DriveInfo $root).DriveType -ne [IO.DriveType]::Network)
+    } catch { }
+    $abandoned = $onlyThisPc -and -not (Get-Process -Name git -ErrorAction SilentlyContinue)
+    $locks = @(Get-ChildItem -LiteralPath $Mirror -File -Force -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.lock' -or $_.Name -eq 'packed-refs.new' })
+    foreach ($lock in $locks) {
+        if ($abandoned -or ((Get-Date) - $lock.LastWriteTime).TotalMinutes -gt 10) {
+            Remove-Item -LiteralPath $lock.FullName -Force
+            Write-Log -Level WARN -Message "Se borró un archivo de bloqueo que quedó de una corrida interrumpida: $($lock.FullName)"
+        }
+        else {
+            Write-Log -Level WARN -Message "Hay un archivo de bloqueo reciente: $($lock.FullName). Si no hay otro backup en curso, esperá 10 minutos o borralo a mano."
+        }
+    }
+}
+
+function Read-PreviousBundle {
+    # Referencias del bundle ya guardado. Un bundle que no se puede leer NO es "no
+    # había nada": se aparta con otro nombre, no se borra, y cuenta como error.
+    if (-not (Test-Path -LiteralPath $BundlePath -PathType Leaf) -and (Test-Path -LiteralPath "$BundlePath.previous" -PathType Leaf)) {
+        Move-Item -LiteralPath "$BundlePath.previous" -Destination $BundlePath
+    }
+    if (-not (Test-Path -LiteralPath $BundlePath -PathType Leaf)) { return (ConvertTo-RefMap -Lines @()) }
+    $heads = Invoke-GitCapture -Arguments @('bundle', 'list-heads', $BundlePath)
+    if ($heads.ExitCode -eq 0) { return (ConvertTo-RefMap -Lines $heads.Lines) }
+    Move-UnreadableBundle -Reason $heads.Output
+    return (ConvertTo-RefMap -Lines @())
+}
+
+function Move-UnreadableBundle {
+    param([string]$Reason)
+    $aside = Join-Path $BaseDir ("{0}.ilegible-{1}.bundle" -f $Repo, (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Move-Item -LiteralPath $BundlePath -Destination $aside
+    $message = "El bundle anterior no se pudo leer. Quedó apartado en $aside y se genera uno nuevo. $Reason"
+    $script:Failures.Add([PSCustomObject]@{ Operation = 'Git Bundle anterior'; File = $aside; Error = $message })
+    Write-Log -Level ERROR -Message $message
+}
+
+function New-GitMirror {
+    # Clona en una carpeta temporal y la renombra al terminar: un corte no deja un
+    # mirror a medias. Si hay bundle, arranca de él para recuperar lo conservado.
+    # Devuelve $true si el mirror ya quedó actualizado contra el servidor.
+    param([bool]$FromBundle)
+    $cloning = "$MirrorDir.clonando"
+    $clone = {
+        param($Origin)
+        if (Test-Path -LiteralPath $cloning) { Remove-Item -LiteralPath $cloning -Recurse -Force }
+        return (Invoke-GitCapture -Arguments @('-c', 'core.longpaths=true', 'clone', '--quiet', '--mirror', $Origin, $cloning))
+    }
+    $updated = $false
+    if ($FromBundle) {
+        Write-Log -Message 'No está el Git mirror: se rearma desde el bundle guardado.'
+        $result = & $clone $BundlePath
+        if ($result.ExitCode -eq 0) { $result = Invoke-GitCapture -Arguments @('-C', $cloning, 'remote', 'set-url', 'origin', $script:Source.CloneUrl) }
+        if ($result.ExitCode -ne 0) { Move-UnreadableBundle -Reason $result.Output; $FromBundle = $false }
+    }
+    if (-not $FromBundle) {
+        Invoke-WithRetry -Operation 'Git Mirror' -Action {
+            $result = & $clone $script:Source.CloneUrl
+            if ($result.ExitCode -ne 0) { throw "Git terminó con código $($result.ExitCode). $($result.Output)" }
+        } | Out-Null
+        $updated = $true
+    }
+    # El antivirus puede retener la carpeta recién creada unos segundos.
+    for ($try = 1; ; $try++) {
+        try { Move-Item -LiteralPath $cloning -Destination $MirrorDir; break }
+        catch { if ($try -ge 5) { throw }; Start-Sleep -Seconds 2 }
+    }
+    return $updated
+}
+
+function Update-GitMirror {
+    # Actualiza el mirror sin perder nada de lo que ya estaba respaldado.
+    Assert-GitVersion
+    if (Test-Path -LiteralPath $MirrorDir) { Remove-StaleGitLock -Mirror $MirrorDir }
+    elseif ($PreviousManifest.ContainsKey("$Repo.bundle") -and -not (Test-Path -LiteralPath $BundlePath) -and -not (Test-Path -LiteralPath "$BundlePath.previous")) {
+        $message = 'Faltan el Git mirror y el bundle que figuraban en el manifiesto. Se empieza de cero: la historia que se hubiera conservado antes ya no está.'
+        $script:Failures.Add([PSCustomObject]@{ Operation = 'Git Mirror'; File = $MirrorDir; Error = $message })
+        Write-Log -Level ERROR -Message $message
+    }
+
+    $saved = Read-PreviousBundle
+    $upToDate = $false
+    if (-not (Test-Path -LiteralPath $MirrorDir)) { $upToDate = New-GitMirror -FromBundle ($saved.Count -gt 0) }
+    if (-not (Test-Path -LiteralPath $BundlePath -PathType Leaf)) { $saved = ConvertTo-RefMap -Lines @() }
+
+    # Sin este refspec negativo, "remote update --prune" borraría lo conservado.
+    $keep = "^$($script:ArchivePrefix)*"
+    $refspecs = Invoke-MirrorGit -Operation 'Configuración del mirror' -Arguments @('config', '--get-all', 'remote.origin.fetch')
+    if ($refspecs.Lines -cnotcontains $keep) {
+        Invoke-MirrorGit -Operation 'Configuración del mirror' -Arguments @('config', '--add', 'remote.origin.fetch', $keep) | Out-Null
+    }
+
+    $before = ConvertTo-RefMap -Lines @()
+    if (-not $upToDate) {
+        if ($saved.Count -eq 0) {
+            # Hay mirror pero no bundle (primera corrida cortada, bundle apartado):
+            # se guarda lo que hay antes de traer cambios.
+            Write-Log -Message 'No hay un bundle anterior: se genera uno con el mirror actual antes de actualizarlo.'
+            try {
+                & $BundleScript -Repository $script:Source.FullPath -MirrorPath $MirrorDir -BundlePath $BundlePath -ReportPath $BundleReportPath | Out-Null
+                $saved = Read-PreviousBundle
+            }
+            catch { Write-Log -Level WARN -Message "No se pudo generar el bundle previo; se protege cada referencia en el mirror. $($_.Exception.Message)" }
+        }
+        # Lo que el mirror tiene y el bundle no (por ejemplo, por una corrida
+        # cortada) se fija antes de actualizar. Normalmente no hay nada.
+        $before = Get-MirrorRefMap
+        $pins = New-Object System.Collections.Generic.List[object]
+        foreach ($name in @($before.Keys)) {
+            if ($name.StartsWith($script:ArchivePrefix)) { continue }
+            if ($saved.ContainsKey($name) -and $saved[$name] -ceq $before[$name]) { continue }
+            $pin = Get-ArchiveRefName -Name $name -Oid $before[$name] -Prefix $script:PendingPrefix
+            if (-not $before.ContainsKey($pin)) { $pins.Add([PSCustomObject]@{ Source = $name; Target = $pin; Oid = $before[$name] }) }
+        }
+        Add-MirrorRef -Refs $pins -Operation 'Resguardo previo a la actualización'
+        foreach ($pin in $pins) { $before[$pin.Target] = $pin.Oid }
+
+        Invoke-WithRetry -Operation 'Git Mirror' -Action {
+            Invoke-MirrorGit -Operation 'Actualización del mirror' -Arguments @('remote', 'update', '--prune')
+        } | Out-Null
+    }
+    Save-RewrittenHistory -Saved $saved -Before $before
+}
+
+function Save-RewrittenHistory {
+    # Compara lo que había (bundle + mirror anterior + pendientes) con lo que quedó
+    # y conserva cada rama o tag reescrito o borrado.
+    param($Saved, $Before)
+    $now = Get-MirrorRefMap
+
+    $old = New-Object System.Collections.Generic.List[object]
+    $fromBundle = New-Object System.Collections.Generic.List[object]
+    $fromMirror = New-Object System.Collections.Generic.List[object]
+    foreach ($origin in @('bundle', 'mirror')) {
+        $map = if ($origin -eq 'bundle') { $Saved } else { $Before }
+        foreach ($name in @($map.Keys)) {
+            if ($name.StartsWith($script:PendingPrefix)) {
+                $rest = $name.Substring($script:PendingPrefix.Length)
+                $old.Add([PSCustomObject]@{ Name = 'refs/' + $rest.Substring(0, $rest.LastIndexOf('/')); Oid = $map[$name]; Source = $name; Origin = $origin })
+            }
+            elseif ($name.StartsWith($script:ArchivePrefix)) {
+                # Conservado antes que ya no está en el mirror: se repone del bundle.
+                if ($origin -eq 'bundle' -and -not $now.ContainsKey($name)) { $fromBundle.Add([PSCustomObject]@{ Source = $name; Target = $name; Oid = $map[$name] }) }
+            }
+            elseif ($origin -eq 'bundle') {
+                $old.Add([PSCustomObject]@{ Name = $name; Oid = $map[$name]; Source = $name; Origin = $origin })
+            }
+            # Las refs comunes del mirror anterior están en el bundle o tienen pendiente.
+        }
+    }
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($item in $old) {
+        if (-not $seen.Add("$($item.Name) $($item.Oid)")) { continue }
+        $current = if ($now.ContainsKey($item.Name)) { $now[$item.Name] } else { $null }
+        if ($current -ceq $item.Oid) { continue }
+        # Un avance normal contiene al commit anterior. Los tags no avanzan, y las
+        # fusiones de prueba de los PR se rehacen enteras: ahí no hace falta mirar.
+        if ($current -and -not $item.Name.StartsWith('refs/tags/') -and $item.Name -notmatch '^refs/pull/\d+/merge$') {
+            if ((Invoke-GitCapture -Arguments @('-C', $MirrorDir, 'merge-base', '--is-ancestor', $item.Oid, $current)).ExitCode -eq 0) { continue }
+        }
+        $kept = Get-ArchiveRefName -Name $item.Name -Oid $item.Oid
+        if (-not $now.ContainsKey($kept)) {
+            $pair = [PSCustomObject]@{ Source = $item.Source; Target = $kept; Oid = $item.Oid }
+            if ($item.Origin -eq 'bundle') { $fromBundle.Add($pair) } else { $fromMirror.Add($pair) }
+        }
+        if ($item.Name -match '^refs/(heads|tags)/(.+)$') {
+            $script:HistoryRewrites.Add([PSCustomObject]@{
+                Type = $(if ($Matches[1] -eq 'heads') { 'rama' } else { 'tag' })
+                Name = $Matches[2]
+                Previous = $item.Oid
+                Current = $current
+                KeptAs = $kept
+            })
+        }
+        else { $script:OtherRefsKept++ }
+    }
+
+    Copy-RefFromBundle -Refs $fromBundle -Operation 'Conservación desde el bundle anterior'
+    Add-MirrorRef -Refs $fromMirror -Operation 'Conservación desde el mirror'
+
+    # Comprobar en disco antes de soltar los pendientes. Windows no distingue
+    # mayúsculas en nombres de archivo: Feature y feature con el mismo commit
+    # pueden quedar con una sola grafía, y eso no pierde nada.
+    if (($fromBundle.Count + $fromMirror.Count) -gt 0) {
+        $check = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $now = Get-MirrorRefMap
+        foreach ($name in @($now.Keys)) { [void]$check.Add("$name $($now[$name])") }
+        foreach ($pair in @($fromBundle.ToArray()) + @($fromMirror.ToArray())) {
+            if (-not $check.Contains("$($pair.Target) $($pair.Oid)")) { throw "No se pudo conservar $($pair.Source) ($($pair.Oid)). El bundle anterior queda intacto." }
+        }
+    }
+    foreach ($name in @($now.Keys | Where-Object { $_.StartsWith($script:PendingPrefix) })) {
+        Invoke-MirrorGit -Operation 'Limpieza de pendientes' -Arguments @('update-ref', '-d', $name) | Out-Null
+    }
+    if (($fromBundle.Count + $fromMirror.Count) -gt 0) {
+        # Solo ordena archivos: si falla, no se pierde nada y no corta el backup.
+        Invoke-GitCapture -Arguments @('-C', $MirrorDir, 'pack-refs', '--all') | Out-Null
+    }
+    Write-HistoryNotice
+}
+
+function Write-HistoryNotice {
+    $total = $script:HistoryRewrites.Count
+    if ($script:OtherRefsKept -gt 0) { Write-Log -Message "También se conservó la versión anterior de $($script:OtherRefsKept) referencias que no son ramas ni tags (pull requests y similares)." }
+    if ($total -eq 0) { return }
+
+    $historyPath = Join-Path $BaseDir 'HISTORIA-REESCRITA.txt'
+    $lines = @()
+    if (-not (Test-Path -LiteralPath $historyPath)) {
+        $lines += @(
+            "Historia reescrita o borrada en el servidor: $($script:Source.FullPath)",
+            '',
+            'Cada entrada es una rama o un tag que alguien reescribió (force push) o borró.',
+            'La versión anterior NO se perdió: está dentro del bundle con el nombre "Conservado como".',
+            '',
+            'Para recuperarla, en PowerShell (cambiá CONSERVADO por ese nombre):',
+            "  git clone `"$BundlePath`" C:\temp\rescate",
+            '  git -C C:\temp\rescate fetch origin "CONSERVADO:refs/heads/rescate"',
+            '  git -C C:\temp\rescate switch rescate',
+            'Si es un tag, en la segunda línea usá refs/tags/rescate y en la tercera: git -C C:\temp\rescate switch --detach rescate',
+            ''
+        )
+    }
+    $lines += "=== $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
+    $shown = 0
+    foreach ($item in $script:HistoryRewrites) {
+        $what = if ($item.Current) { "se reescribió: estaba en $($item.Previous.Substring(0, 12)) y ahora está en $($item.Current.Substring(0, 12))" } else { "se borró: estaba en $($item.Previous.Substring(0, 12))" }
+        $lines += "$($item.Type) $($item.Name) $what"
+        $lines += "  Conservado como: $($item.KeptAs)"
+        $shown++
+        if ($shown -le 20) { Write-Log -Level WARN -Message "En el servidor, $($item.Type) $($item.Name) $what. Se conserva la versión anterior." }
+    }
+    if ($total -gt 20) { Write-Log -Level WARN -Message "... y $($total - 20) más. La lista completa está en $historyPath" }
+    $lines += ''
+    Add-Content -LiteralPath $historyPath -Value $lines -Encoding UTF8
+}
+
+function Clear-GitLeftover {
+    # Restos de una ejecución cortada que solo ocupan lugar. La carpeta ya está
+    # reservada para esta ejecución. Los .lock los trata Remove-StaleGitLock, y las
+    # copias de versiones anteriores de -VerifyOnly, New-GitBundle.ps1.
+    $busy = [bool](Get-Process -Name git -ErrorAction SilentlyContinue)
+    $objectsDir = Join-Path $MirrorDir 'objects'
+    if (Test-Path -LiteralPath $objectsDir) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $objectsDir -Filter 'tmp_*' -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+            # Con otro Git abierto en la PC, solo lo que ya tiene más de una hora.
+            if ($busy -and $item.LastWriteTime -gt (Get-Date).AddHours(-1)) { continue }
+            Remove-Item -LiteralPath $item.FullName -Force
+            Write-Log -Level WARN -Message "Se quitó un resto de una ejecución cortada: $($item.FullName)"
+        }
+    }
+    # Copia temporal de la prueba de restauración: ocupa lo mismo que el repositorio.
+    foreach ($item in @(Get-ChildItem -LiteralPath $BaseDir -Directory -Force | Where-Object { $_.Name -match '^\.bundle-restore-[0-9a-f]{32}$' })) {
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Log -Level WARN -Message "Se quitó una copia temporal de una ejecución cortada: $($item.FullName)"
+    }
 }
 
 function Test-GitBundleFile {
@@ -141,9 +607,10 @@ function Test-GitBundleFile {
     # temporary one (a full bundle has no prerequisites). It only checks the
     # header and refs, not the pack data, so the bundle is also restored into
     # a temporary repository and checked with fsck.
-    param([Parameter(Mandatory=$true)][string]$Path)
-    # Temporary repositories live next to the bundle (same drive as the backup).
-    $tempRoot = Join-Path (Split-Path -Parent $Path) (".bundle-verify-" + [guid]::NewGuid().ToString('N'))
+    param([Parameter(Mandatory=$true)][string]$Path, [switch]$SkipRestore)
+    # La verificación no escribe nada en el backup: los repositorios temporales van
+    # a la carpeta temporal del usuario.
+    $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("ghb-verify-" + [guid]::NewGuid().ToString('N'))
     $emptyRepo = Join-Path $tempRoot 'empty.git'
     $restoreRepo = Join-Path $tempRoot 'restore.git'
     try {
@@ -156,6 +623,7 @@ function Test-GitBundleFile {
             # reject legacy-but-valid objects found in real repositories.
             @('-C', $restoreRepo, 'fsck', '--connectivity-only', '--no-progress')
         )
+        if ($SkipRestore) { $steps = $steps[0..1] }
         foreach ($step in $steps) {
             $result = Invoke-GitCapture -Arguments $step
             if ($result.ExitCode -ne 0) { return $result }
@@ -170,6 +638,37 @@ function Test-GitBundleFile {
             }
         }
     }
+}
+
+function Test-TempSpace {
+    # ¿Entra en la carpeta temporal la restauración de prueba del bundle?
+    param([Parameter(Mandatory=$true)][string]$Path)
+    try {
+        $drive = New-Object System.IO.DriveInfo ([IO.Path]::GetPathRoot([IO.Path]::GetTempPath()))
+        return ($drive.AvailableFreeSpace -gt ((Get-Item -LiteralPath $Path).Length * 1.2 + 50MB))
+    }
+    catch { return $true }
+}
+
+function Get-VerifyLogDir {
+    # Carpeta para los registros de la verificación, siempre fuera del backup: junto
+    # a los scripts o, si no se puede escribir ahí, en los datos locales del usuario.
+    $inside = $Destination.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $candidates = @((Join-Path $PSScriptRoot 'logs'))
+    if ($env:LOCALAPPDATA) { $candidates += Join-Path $env:LOCALAPPDATA 'GitHub-Release-Backup\logs' }
+    $candidates += Join-Path ([IO.Path]::GetTempPath()) 'GitHub-Release-Backup-logs'
+    foreach ($dir in $candidates) {
+        if ($dir.StartsWith($inside, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        try {
+            New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null
+            $probe = Join-Path $dir ('.prueba-' + [guid]::NewGuid().ToString('N'))
+            [IO.File]::WriteAllText($probe, '')
+            [IO.File]::Delete($probe)
+            return $dir
+        }
+        catch { }
+    }
+    return $null
 }
 
 function Add-Result {
@@ -189,6 +688,21 @@ function Add-Result {
         RemoteSHA256 = $RemoteSHA256
         Message      = $Message
     })
+}
+
+function Save-Checkpoint {
+    # Una línea por archivo ya validado. El manifiesto se escribe recién al final:
+    # sin esto, un corte obliga a bajar de nuevo todo lo que no tiene hash publicado.
+    param([Parameter(Mandatory=$true)][string]$Path, [string]$LocalSHA256, [string]$RemoteSHA256)
+    $entry = [PSCustomObject]@{
+        File = $Path.Substring($BaseDir.Length + 1)
+        Size = (Get-Item -LiteralPath $Path).Length
+        SHA256 = $LocalSHA256
+        RemoteSHA256 = $RemoteSHA256
+        Verified = $(if ($RemoteSHA256) { $script:Source.ProviderName } else { 'Local' })
+    }
+    try { [IO.File]::AppendAllText($CheckpointPath, (ConvertTo-Json -InputObject $entry -Compress) + "`n", (New-Object System.Text.UTF8Encoding($false))) }
+    catch { Write-Log -Level WARN -Message "No se pudo anotar el avance: $($_.Exception.Message)" }
 }
 
 function Test-ExistingFile {
@@ -218,6 +732,37 @@ function Test-ExistingFile {
     return $false
 }
 
+function Assert-CompleteArchive {
+    # El código fuente llega sin tamaño ni hash publicados: se comprueba que el
+    # archivo esté entero. Un ZIP cortado pierde el índice, que va al final; un GZIP
+    # anota al final el tamaño del contenido.
+    param([Parameter(Mandatory=$true)][string]$Path, [Parameter(Mandatory=$true)][string]$Name)
+    if ($Name -notmatch '\.(zip|tar\.gz|tgz)$') { return }
+    Add-Type -AssemblyName System.IO.Compression
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        if ($Name -match '\.zip$') {
+            $zip = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Read, $true)
+            try { if ($zip.Entries.Count -eq 0) { throw 'no contiene archivos.' } } finally { $zip.Dispose() }
+            return
+        }
+        [void]$stream.Seek(-4, [IO.SeekOrigin]::End)
+        $tail = New-Object byte[] 4
+        [void]$stream.Read($tail, 0, 4)
+        $stream.Position = 0
+        $gzip = New-Object IO.Compression.GZipStream($stream, [IO.Compression.CompressionMode]::Decompress, $true)
+        try {
+            $buffer = New-Object byte[] 1048576
+            [long]$total = 0
+            while (($n = $gzip.Read($buffer, 0, $buffer.Length)) -gt 0) { $total += $n }
+        }
+        finally { $gzip.Dispose() }
+        if (($total % 4294967296) -ne [BitConverter]::ToUInt32($tail, 0)) { throw 'termina antes de tiempo.' }
+    }
+    catch { throw "El archivo descargado está incompleto o dañado: $($_.Exception.Message)" }
+    finally { $stream.Dispose() }
+}
+
 function Invoke-VerifiedDownload {
     param(
         [Parameter(Mandatory=$true)][string]$Url,
@@ -227,8 +772,11 @@ function Invoke-VerifiedDownload {
         [string]$ExpectedDigest,
         [string]$PreviousDigest,
         # Un fallo de un archivo opcional se registra como aviso, no como error.
-        [switch]$Optional
+        [switch]$Optional,
+        # Código fuente: se comprueba que el ZIP o TAR.GZ esté entero.
+        [switch]$IsArchive
     )
+    Set-LastItem $Operation
 
     if (Test-ExistingFile -Path $Path -ExpectedSize $ExpectedSize -ExpectedDigest $ExpectedDigest -PreviousDigest $PreviousDigest) {
         $hash = Get-Sha256 -Path $Path
@@ -251,7 +799,7 @@ function Invoke-VerifiedDownload {
                 Remove-Item -LiteralPath $partial -Force
             }
 
-            Invoke-WebRequest -Uri $Url -Headers $script:Headers -OutFile $partial -UseBasicParsing
+            Invoke-WebRequest -Uri $Url -Headers $script:Headers -OutFile $partial -UseBasicParsing @script:WebLimits
 
             if (-not (Test-Path -LiteralPath $partial -PathType Leaf)) {
                 throw "La descarga no generó el archivo esperado."
@@ -271,17 +819,19 @@ function Invoke-VerifiedDownload {
                     throw "SHA256 remoto no coincide. Esperado: $ExpectedDigest; recibido: $actual"
                 }
             }
+            if ($IsArchive) { Assert-CompleteArchive -Path $partial -Name $Path }
         } | Out-Null
 
         # Replace the destination only after the temporary download is complete
         # and has passed size/digest validation.
-        Move-Item -LiteralPath $partial -Destination $Path -Force | Out-Null
+        Move-FileAtomic -Source $partial -Destination $Path
 
         $hash = Get-Sha256 -Path $Path
         $status = if ($ExpectedDigest) { 'DOWNLOADED_VERIFIED' } else { 'DOWNLOADED_HASHED' }
         $message = if ($ExpectedDigest) { "Descarga validada contra SHA256 de $($script:Source.ProviderName)." } else { "Descarga completada; $($script:Source.ProviderName) no publicó digest para este archivo." }
         Write-Log -Level SUCCESS -Message "Descargado: $Path"
         Add-Result -File $Path -Status $status -LocalSHA256 $hash -RemoteSHA256 $ExpectedDigest -Message $message
+        Save-Checkpoint -Path $Path -LocalSHA256 $hash -RemoteSHA256 $ExpectedDigest
     }
     catch {
         if (Test-Path -LiteralPath $partial) {
@@ -294,6 +844,55 @@ function Invoke-VerifiedDownload {
         $script:Failures.Add([PSCustomObject]@{ Operation = $Operation; File = $Path; Error = $_.Exception.Message })
         Write-Log -Level ERROR -Message ("Falló {0}: {1}" -f $Operation, $_.Exception.Message)
     }
+}
+
+function Assert-FreeSpace {
+    # Corta antes de empezar si no entra, en lugar de fallar archivo por archivo.
+    param([long]$Needed, [Parameter(Mandatory=$true)][string]$For)
+    if ($Needed -le 0) { return }
+    $free = $null
+    try {
+        $root = [IO.Path]::GetPathRoot($BaseDir)
+        # DriveInfo no admite carpetas de red; este objeto de Windows, sí.
+        if ($root -match '^\\\\') { $free = [long](New-Object -ComObject Scripting.FileSystemObject).GetDrive($root).AvailableSpace }
+        else { $free = (New-Object IO.DriveInfo($BaseDir)).AvailableFreeSpace }
+    } catch {}
+    if ($null -eq $free) { Write-Log -Level WARN -Message "No se pudo saber cuánto espacio libre hay en $BaseDir."; return }
+    $required = [long]($Needed * 1.05) + 50MB
+    if ($free -lt $required) {
+        throw ('No hay espacio suficiente para {0}: hacen falta {1:N0} MB (con margen) y hay {2:N0} MB libres.' -f $For, ($required / 1MB), ($free / 1MB))
+    }
+}
+
+function Get-ReleaseFolderMap {
+    # Carpeta de cada release. Dos tags distintos pueden dar el mismo nombre (x/1 y
+    # x_1, o v1-RC y v1-rc en Windows): el más antiguo lo conserva y los demás
+    # agregan una marca fija calculada del tag, igual en todas las ejecuciones.
+    param([object[]]$Releases)
+    $map = @{}
+    $used = @{}
+    foreach ($release in @($Releases | Sort-Object @{ Expression = { $_.SortDate } }, @{ Expression = { [long]$_.Raw.id } }, TagName)) {
+        $tag = [string]$release.TagName
+        $safeTag = $tag -replace '[\\/:*?"<>|]', '_'
+        # En UTC: con la hora local, PowerShell 5.1 y 7 (u otra zona horaria) daban
+        # carpetas distintas. Si ya existe la que se usaba antes, se sigue con esa.
+        $utc = if ($release.FolderDate -is [datetime]) { $release.FolderDate.ToUniversalTime() } else { [DateTimeOffset]::Parse([string]$release.FolderDate, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal).UtcDateTime }
+        $name = '{0}_{1}' -f $utc.ToString('yyyy-MM-dd'), $safeTag
+        $localName = '{0}_{1}' -f ([datetime]$release.FolderDate).ToString('yyyy-MM-dd'), $safeTag
+        if ($localName -ne $name -and (Test-Path -LiteralPath (Join-Path $ReleaseDir $localName))) { $name = $localName }
+        $shared = $false
+        if ($used.ContainsKey($name) -and $used[$name] -cne $tag) {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $mark = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($tag)), 0, 4).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+            foreach ($key in @($map.Keys)) { if ($map[$key].Name -eq $name) { $map[$key].Shared = $true } }
+            Write-Log -Level WARN -Message "El tag $tag daría la misma carpeta que $($used[$name]): se guarda en ${name}_$mark."
+            $name = "${name}_$mark"
+        }
+        $used[$name] = $tag
+        # La clave distingue mayúsculas, a diferencia de una tabla común.
+        $map[[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($tag))] = [PSCustomObject]@{ Name = $name; Shared = $shared }
+    }
+    return $map
 }
 
 function Read-RepositoryList {
@@ -312,7 +911,7 @@ function Read-RepositoryList {
             $url = if ($row.PSObject.Properties['Repository']) { $row.Repository } elseif ($row.PSObject.Properties['Url']) { $row.Url } else { $null }
             if (-not $url -or ([string]$url).Trim().StartsWith('#')) { continue }
             $providerValue = if ($row.PSObject.Properties['Provider'] -and $row.Provider) { ([string]$row.Provider).Trim() } else { $null }
-            if ($providerValue -and $providerValue -notin @('Auto', 'GitHub', 'Gitea', 'GitLab')) { throw "Plataforma no válida en la lista para ${url}: $providerValue" }
+            if ($providerValue -and $providerValue -notin @('Auto', 'GitHub', 'Gitea', 'GitLab', 'Git')) { throw "Plataforma no válida en la lista para ${url}: $providerValue" }
             $serverValue = if ($row.PSObject.Properties['ServerUrl'] -and $row.ServerUrl) { ([string]$row.ServerUrl).Trim() } else { $null }
             $entries += [PSCustomObject]@{ Repository = ([string]$url).Trim(); Provider = $providerValue; ServerUrl = $serverValue }
         }
@@ -338,6 +937,28 @@ function Read-RepositoryList {
     return $unique
 }
 
+function New-ListReport {
+    # ExitCode queda en null mientras la lista no termina.
+    param($ExitCode = $null)
+    return [PSCustomObject]@{
+        List = $listPath
+        Destination = $Destination
+        Mode = $(if ($VerifyOnly) { 'VerifyOnly' } else { 'Backup' })
+        StartedAt = $listStarted.ToString('o')
+        FinishedAt = (Get-Date).ToString('o')
+        Total = $listResults.Count
+        Ok = @($listResults | Where-Object { $_.Status -eq 'OK' }).Count
+        Failed = @($listResults | Where-Object { $_.Status -eq 'FAILED' }).Count
+        VerifyFailed = @($listResults | Where-Object { $_.Status -eq 'VERIFY_FAILED' }).Count
+        HistoryRewritten = @($listResults | Where-Object { $_.HistoryRewrites -gt 0 }).Count
+        ExitCode = $ExitCode
+        Repositories = @($listResults)
+        Planned = @($entries | ForEach-Object { $_.Repository })
+    }
+}
+
+# Todo lo que sigue va dentro de este try, para cerrar siempre el log (ver el final).
+try {
 # -----------------------------------------------------------------------------
 # 0. COPIA NUEVA (-Snapshot) Y LISTA DE REPOSITORIOS (-RepositoryList)
 # -----------------------------------------------------------------------------
@@ -367,16 +988,48 @@ if ($RepositoryList) {
     if ($entries.Count -eq 0) { throw "La lista no tiene repositorios: $listPath" }
 
     $listStarted = Get-Date
-    $listReportDir = Join-Path $Destination 'list-reports'
-    New-Item -ItemType Directory -Force -Path $listReportDir | Out-Null
+    if ($VerifyOnly) {
+        $listReportDir = Get-VerifyLogDir
+        if (-not $listReportDir) { throw 'No hay ninguna carpeta donde escribir el reporte de la verificación.' }
+    }
+    else {
+        $listReportDir = Join-Path $Destination 'list-reports'
+        New-Item -ItemType Directory -Force -Path $listReportDir | Out-Null
+    }
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     $script:LogFile = Join-Path $listReportDir ("list_{0}_{1}.log" -f $stamp, $(if ($VerifyOnly) { 'verify' } else { 'backup' }))
     Write-Log -Message ("Lista: {0} ({1} repositorios). Destino: {2}" -f $listPath, $entries.Count, $Destination)
 
+    # Avisos antes de empezar. No cambian qué se respalda ni el código de salida.
+    $byFolder = @{}
+    foreach ($entry in $entries) {
+        if ($entry.Repository -notmatch '^https?://[^/?#@]+/[^?#]*[^/?#]') { Write-Log -Level WARN -Message "Esta entrada no es una URL de repositorio y va a fallar: $($entry.Repository)"; continue }
+        $folderName = ($entry.Repository.TrimEnd('/') -split '/')[-1] -replace '\.git$', ''
+        if ($byFolder.ContainsKey($folderName)) { Write-Log -Level WARN -Message "$($entry.Repository) usa la misma carpeta ($folderName) que $($byFolder[$folderName]): va a fallar. Usá otro destino para uno de los dos." }
+        else { $byFolder[$folderName] = $entry.Repository }
+    }
+    $lastReport = $null
+    if (-not $VerifyOnly) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $listReportDir -Filter 'list_*.json' -File | Sort-Object Name -Descending)) {
+            try { $candidate = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { continue }
+            if ($candidate.List -eq $listPath -and $candidate.Mode -eq 'Backup') { $lastReport = $candidate; break }
+        }
+    }
+    if ($lastReport) {
+        # Los planeados, no solo los procesados: la vez anterior pudo cortarse.
+        $before = if ($lastReport.Planned) { @($lastReport.Planned) } else { @($lastReport.Repositories | ForEach-Object { $_.Repository }) }
+        $now = @($entries | ForEach-Object { $_.Repository })
+        foreach ($gone in @($before | Where-Object { $_ -and $_ -notin $now })) { Write-Log -Level WARN -Message "Ya no está en la lista (su backup se conserva, pero no se actualiza): $gone" }
+        foreach ($new in @($now | Where-Object { $_ -notin $before })) { Write-Log -Message "Nuevo en la lista: $new" }
+        if ($lastReport.PSObject.Properties['ExitCode'] -and $null -eq $lastReport.ExitCode) { Write-Log -Level WARN -Message "La vez anterior la lista se cortó: se habían procesado $(@($lastReport.Repositories).Count) de $(@($before).Count)." }
+    }
+
+    $listReportPath = Join-Path $listReportDir ("list_{0}{1}.json" -f $stamp, $(if ($VerifyOnly) { '_verify' } else { '' }))
     $listResults = @()
     $i = 0
     foreach ($entry in $entries) {
         $i++
+        $script:LastItem = $entry.Repository
         Write-Log -Message ("===== [{0}/{1}] {2} =====" -f $i, $entries.Count, $entry.Repository)
         $childArgs = @{
             Repository = $entry.Repository
@@ -394,6 +1047,7 @@ if ($RepositoryList) {
         $entryStarted = Get-Date
         $message = ''
         $global:LASTEXITCODE = $null
+        $global:BackupHistoryRewrites = 0
         try {
             # Cada repositorio corre con el mismo script, aislado: si uno falla, sigue el siguiente.
             & $PSCommandPath @childArgs
@@ -410,39 +1064,33 @@ if ($RepositoryList) {
             Provider = $entryProvider
             ExitCode = $code
             Status = $status
+            HistoryRewrites = [int]$global:BackupHistoryRewrites
             Message = $message
             StartedAt = $entryStarted.ToString('o')
             FinishedAt = (Get-Date).ToString('o')
         }
+        # Después de cada repositorio: si se corta, queda hasta dónde llegó.
+        Save-JsonFile -Object (New-ListReport) -Path $listReportPath -Depth 6
     }
 
     $failed = @($listResults | Where-Object { $_.Status -eq 'FAILED' })
     $verifyFailed = @($listResults | Where-Object { $_.Status -eq 'VERIFY_FAILED' })
     $listExit = if ($failed.Count -gt 0) { 1 } elseif ($verifyFailed.Count -gt 0) { 2 } else { 0 }
-
-    $listReport = [PSCustomObject]@{
-        List = $listPath
-        Destination = $Destination
-        Mode = $(if ($VerifyOnly) { 'VerifyOnly' } else { 'Backup' })
-        StartedAt = $listStarted.ToString('o')
-        FinishedAt = (Get-Date).ToString('o')
-        Total = $listResults.Count
-        Ok = @($listResults | Where-Object { $_.Status -eq 'OK' }).Count
-        Failed = $failed.Count
-        VerifyFailed = $verifyFailed.Count
-        ExitCode = $listExit
-        Repositories = $listResults
-    }
-    $listReportPath = Join-Path $listReportDir ("list_{0}.json" -f $stamp)
-    $listReport | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $listReportPath -Encoding UTF8
+    $listReport = New-ListReport -ExitCode $listExit
+    Save-JsonFile -Object $listReport -Path $listReportPath -Depth 6
 
     Write-Log -Message '===== Resumen de la lista ====='
     foreach ($result in $listResults) {
         $level = switch ($result.Status) { 'OK' { 'SUCCESS' } default { 'ERROR' } }
-        Write-Log -Level $level -Message ("{0}  {1} (código {2})" -f $result.Status.PadRight(13), $result.Repository, $result.ExitCode)
+        $note = ''
+        if ($result.HistoryRewrites -gt 0) {
+            $note = "  <- HISTORIA REESCRITA: $($result.HistoryRewrites) ramas o tags, versión anterior conservada"
+            if ($level -eq 'SUCCESS') { $level = 'WARN' }
+        }
+        Write-Log -Level $level -Message ("{0}  {1} (código {2}){3}" -f $result.Status.PadRight(13), $result.Repository, $result.ExitCode, $note)
     }
     Write-Log -Message ("Total: {0}; correctos: {1}; con errores: {2}; verificación con errores: {3}. Reporte: {4}" -f $listReport.Total, $listReport.Ok, $listReport.Failed, $listReport.VerifyFailed, $listReportPath)
-    exit $listExit
+    Exit-Backup $listExit "lista terminada: $($listReport.Ok) de $($listReport.Total) repositorios correctos"
 }
 
 # -----------------------------------------------------------------------------
@@ -471,15 +1119,24 @@ $LogDir = Join-Path $BaseDir 'logs'
 $MetadataDir = Join-Path $BaseDir 'metadata'
 $MirrorDir = Join-Path $Destination "$Repo-git-mirror.git"
 $ManifestPath = Join-Path $BaseDir 'SHA256-MANIFEST.csv'
+$CheckpointPath = Join-Path $MetadataDir 'checkpoint.jsonl'
+$RunStatePath = Join-Path $MetadataDir 'run-state.json'
 $BundlePath = Join-Path $BaseDir "$Repo.bundle"
 $BundleReportPath = Join-Path $MetadataDir 'git-bundle-report.json'
 $BundleScript = Join-Path $PSScriptRoot 'New-GitBundle.ps1'
-$script:LogFile = Join-Path $LogDir ("backup_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
 $script:RetryCount = $RetryCount
 $script:RetryDelaySeconds = $RetryDelaySeconds
 $script:Headers = $script:Source.Headers
 
-New-Item -ItemType Directory -Force -Path $ReleaseDir, $LogDir, $MetadataDir | Out-Null
+if ($VerifyOnly) {
+    # Verificar no crea ni cambia nada en la carpeta del backup.
+    $verifyLogDir = Get-VerifyLogDir
+    $script:LogFile = if ($verifyLogDir) { Join-Path $verifyLogDir ("verify_{0}_{1}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), $Repo) } else { $null }
+}
+else {
+    New-Item -ItemType Directory -Force -Path $ReleaseDir, $LogDir, $MetadataDir | Out-Null
+    $script:LogFile = Join-Path $LogDir ("backup_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+}
 
 Write-Log -Message ("Inicio. Repositorio: {0} ({1})" -f $script:Source.FullPath, $(if ($script:Source.ProviderName) { "$($script:Source.ProviderName), $($script:Source.Server)" } else { $script:Source.Server }))
 Write-Log -Message "Destino: $BaseDir"
@@ -495,18 +1152,30 @@ if (Test-Path -LiteralPath $ManifestPath) {
     catch { Write-Log -Level WARN -Message "No se pudo leer el manifiesto anterior: $($_.Exception.Message)" }
 }
 
+# El avance de una ejecución cortada es más nuevo que el manifiesto: tiene prioridad.
+$resumed = 0
+if (Test-Path -LiteralPath $CheckpointPath) {
+    foreach ($line in [IO.File]::ReadAllLines($CheckpointPath)) {
+        # La última línea puede haber quedado cortada.
+        try { $saved = $line | ConvertFrom-Json } catch { continue }
+        if ($saved -and $saved.File -and $saved.SHA256) { $PreviousManifest[$saved.File] = $saved; $resumed++ }
+    }
+    Write-Log -Message "La última ejecución se cortó: hay $resumed archivos ya validados que no llegaron al manifiesto."
+}
+
 # -----------------------------------------------------------------------------
 # 2. MODO VERIFICACIÓN LOCAL
 # -----------------------------------------------------------------------------
 if ($VerifyOnly) {
     if (-not (Test-Path -LiteralPath $ManifestPath)) {
-        Write-Log -Level ERROR -Message 'No existe SHA256-MANIFEST.csv. No hay backup que verificar.'
-        exit 2
+        Write-Log -Level ERROR -Message "No existe $ManifestPath. No hay backup que verificar en esa carpeta."
+        Exit-Backup 2 'no hay manifiesto para verificar'
     }
 
-    $manifest = Import-Csv -LiteralPath $ManifestPath
+    $manifest = if ($resumed -gt 0) { @($PreviousManifest.Values | Sort-Object File) } else { Import-Csv -LiteralPath $ManifestPath }
     $checked = 0
     $bad = 0
+    $bundleHashOk = $false
 
     foreach ($entry in $manifest) {
         $path = Join-Path $BaseDir $entry.File
@@ -524,6 +1193,7 @@ if ($VerifyOnly) {
             Write-Log -Level ERROR -Message "Integridad incorrecta: $($entry.File)"
         }
         else {
+            if ($entry.File -eq "$Repo.bundle" -and $entry.SHA256) { $bundleHashOk = $true }
             Write-Log -Level SUCCESS -Message "OK: $($entry.File)"
         }
     }
@@ -534,20 +1204,40 @@ if ($VerifyOnly) {
             Write-Log -Level ERROR -Message 'No se puede verificar el Git bundle: Git no está instalado.'
         }
         else {
-            $bundleCheck = Test-GitBundleFile -Path $BundlePath
+            $canRestore = Test-TempSpace -Path $BundlePath
+            $bundleCheck = Test-GitBundleFile -Path $BundlePath -SkipRestore:(-not $canRestore)
             if ($bundleCheck.ExitCode -ne 0) {
                 $bad++
                 Write-Log -Level ERROR -Message ("Git bundle inválido: {0}" -f $bundleCheck.Output)
             }
-            else {
+            elseif ($canRestore) {
                 Write-Log -Level SUCCESS -Message "Git bundle: verify, restauración de prueba y fsck correctos ($Repo.bundle)."
+            }
+            elseif ($bundleHashOk) {
+                # Mismo SHA256 que cuando se creó, y en ese momento se restauró en prueba.
+                Write-Log -Level WARN -Message "Git bundle: el SHA256 es correcto, pero no se repitió la restauración de prueba porque falta espacio en $([IO.Path]::GetTempPath()). Para hacerla, liberá espacio o cambiá la variable TEMP a otro disco."
+            }
+            else {
+                $bad++
+                Write-Log -Level ERROR -Message "Git bundle sin SHA256 en el manifiesto y sin espacio en $([IO.Path]::GetTempPath()) para restaurarlo: no se pudo comprobar."
             }
         }
     }
 
     Write-Log -Message "Verificación terminada. Revisados: $checked; con errores: $bad."
-    if ($bad -gt 0) { exit 2 }
-    exit 0
+    if ($script:LogFile) { Write-Log -Message "Log (fuera del backup): $($script:LogFile)" }
+    if ($bad -gt 0) { Exit-Backup 2 "la verificación encontró $bad errores" }
+    Exit-Backup 0 'verificación correcta'
+}
+
+# Una sola ejecución por carpeta: dos a la vez se borran los .partial entre sí.
+# Windows suelta el archivo solo si el proceso muere.
+try {
+    $script:RunLock = New-Object IO.FileStream((Join-Path $MetadataDir '.backup.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+}
+catch {
+    Write-Log -Level ERROR -Message "No se puede usar la carpeta ${BaseDir}: hay otro backup en curso ahí, o no se puede escribir. $($_.Exception.Message)"
+    Exit-Backup 1 'la carpeta está en uso por otra ejecución'
 }
 
 # -----------------------------------------------------------------------------
@@ -556,28 +1246,37 @@ if ($VerifyOnly) {
 # La carpeta se llama como el repositorio: dos repos con el mismo nombre (de otro
 # dueño u otra plataforma) se mezclarían. Los reportes anteriores a esta versión
 # no guardan Server, y entonces eran de github.com.
-$previousReportPath = Join-Path $MetadataDir 'backup-report.json'
-if (Test-Path -LiteralPath $previousReportPath) {
-    try { $previousReport = Get-Content -LiteralPath $previousReportPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $previousReport = $null }
+# El reporte se escribe al final; run-state.json, al empezar: cubre una primera
+# ejecución cortada y un reporte que no se puede leer.
+foreach ($previousReportPath in @((Join-Path $MetadataDir 'backup-report.json'), $RunStatePath)) {
+    if (-not (Test-Path -LiteralPath $previousReportPath)) { continue }
+    try { $previousReport = Get-Content -LiteralPath $previousReportPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+    catch {
+        $previousReport = $null
+        Write-Log -Level WARN -Message "No se pudo leer $previousReportPath para confirmar de qué repositorio es la carpeta."
+    }
     if ($previousReport -and $previousReport.Repository) {
-        $previousServer = if ($previousReport.Server) { [string]$previousReport.Server } else { 'https://github.com' }
+        $previousServer = if ($previousReport.Server) { ([string]$previousReport.Server).Replace($script:FormatMark, '') } else { 'https://github.com' }
         $sameRepo = ([string]$previousReport.Repository -eq $script:Source.FullPath) -and ($previousServer.TrimEnd('/') -eq $script:Source.Server.TrimEnd('/'))
         if (-not $sameRepo) {
             Write-Log -Level ERROR -Message ("La carpeta {0} ya tiene el backup de {1} ({2}). Usá otra carpeta de destino para {3} ({4})." -f $BaseDir, $previousReport.Repository, $previousServer, $script:Source.FullPath, $script:Source.Server)
-            exit 1
+            Exit-Backup 1 'la carpeta es de otro repositorio'
         }
     }
 }
 
+Start-RunState
+
 # -----------------------------------------------------------------------------
 # 3. CONSULTAR RELEASES CON RETRY
 # -----------------------------------------------------------------------------
+Set-LastItem 'consulta de releases'
 try {
     $AllReleases = @(Get-SourceReleases -Source $script:Source)
 }
 catch {
     Write-Log -Level ERROR -Message "No se pudieron consultar los releases: $($_.Exception.Message)"
-    exit 1
+    Exit-Backup 1 'no se pudieron consultar los releases'
 }
 if ($script:Source.Provider -eq 'Git') {
     Write-Log -Message 'Repositorio Git genérico: no tiene releases; se respaldan el Git mirror y el bundle.'
@@ -592,18 +1291,40 @@ $indexTemp = "$indexPath.partial"
 # -InputObject keeps an empty release list as "[]"; piping an empty array
 # would write nothing and leave no file to promote.
 ConvertTo-Json -InputObject @($AllReleases | ForEach-Object { $_.Raw }) -Depth 40 | Set-Content -LiteralPath $indexTemp -Encoding UTF8
-Move-Item -LiteralPath $indexTemp -Destination $indexPath -Force | Out-Null
+Move-FileAtomic -Source $indexTemp -Destination $indexPath
 
 # -----------------------------------------------------------------------------
 # 4. DESCARGAR ASSETS Y ARCHIVOS FUENTE
 # -----------------------------------------------------------------------------
+$folderMap = Get-ReleaseFolderMap -Releases $AllReleases
+[long]$pendingBytes = 0
+foreach ($release in $AllReleases) {
+    $assetsFolder = Join-Path (Join-Path $ReleaseDir $folderMap[[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$release.TagName))].Name) 'assets'
+    foreach ($asset in @($release.Assets | Where-Object { $_.Size })) {
+        $path = Join-Path $assetsFolder $asset.Name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -ne [long]$asset.Size) { $pendingBytes += [long]$asset.Size }
+    }
+}
+if ($pendingBytes -gt 0) { Write-Log -Message ('Por descargar: {0:N1} MB, sin contar el código fuente ni Git, que no informan su tamaño.' -f ($pendingBytes / 1MB)) }
+try { Assert-FreeSpace -Needed $pendingBytes -For 'los archivos de releases' }
+catch {
+    Write-Log -Level ERROR -Message $_.Exception.Message
+    Exit-Backup 1 'no hay espacio suficiente en el disco'
+}
+$origins = @{}
 $index = 0
 foreach ($release in $AllReleases) {
     $index++
     $tag = $release.TagName
-    $safeTag = $tag -replace '[\\/:*?"<>|]', '_'
-    $date = ([datetime]$release.FolderDate).ToString('yyyy-MM-dd')
-    $folder = Join-Path $ReleaseDir ("{0}_{1}" -f $date, $safeTag)
+    $place = $folderMap[[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$tag))]
+    $folder = Join-Path $ReleaseDir $place.Name
+    # Una versión anterior pudo mezclar dos tags en esta carpeta: si lo último que
+    # se guardó era del otro, sus hashes no sirven para dar nada por válido.
+    $trustPrevious = $true
+    if ($place.Shared) {
+        try { $trustPrevious = ((Get-Content -LiteralPath (Join-Path $folder 'release-info.json') -Raw -Encoding UTF8 | ConvertFrom-Json).tag_name -ceq $tag) } catch { $trustPrevious = $false }
+    }
+    $origin = { param($Id, $Name, $Url) [PSCustomObject]@{ ReleaseTag = $tag; ReleaseId = $release.Raw.id; AssetId = $Id; AssetName = $Name; Url = $Url } }
     $assetsFolder = Join-Path $folder 'assets'
     New-Item -ItemType Directory -Force -Path $assetsFolder | Out-Null
 
@@ -615,8 +1336,9 @@ foreach ($release in $AllReleases) {
             continue
         }
         $path = Join-Path $assetsFolder $asset.Name
+        $origins[$path] = & $origin $asset.Id $asset.PublishedName $asset.Url
         $relative = $path.Substring($BaseDir.Length + 1)
-        $previousDigest = if ($PreviousManifest.ContainsKey($relative)) { $PreviousManifest[$relative].SHA256 } else { $null }
+        $previousDigest = if ($trustPrevious -and $PreviousManifest.ContainsKey($relative)) { $PreviousManifest[$relative].SHA256 } else { $null }
         Invoke-VerifiedDownload -Url $asset.Url -Path $path -Operation "Asset $tag/$($asset.Name)" -ExpectedSize $asset.Size -ExpectedDigest $asset.Digest -PreviousDigest $previousDigest -Optional:([bool]$asset.Optional)
     }
 
@@ -626,15 +1348,22 @@ foreach ($release in $AllReleases) {
             continue
         }
         $sourcePath = Join-Path $folder $archive.FileName
+        $origins[$sourcePath] = & $origin $null $archive.FileName $archive.Url
         $relativeSource = $sourcePath.Substring($BaseDir.Length + 1)
         $label = 'Source ' + ($archive.FileName -replace '^source-code\.', '').ToUpperInvariant()
-        Invoke-VerifiedDownload -Url $archive.Url -Path $sourcePath -Operation "$label $tag" -PreviousDigest $(if ($PreviousManifest.ContainsKey($relativeSource)) { $PreviousManifest[$relativeSource].SHA256 } else { $null })
+        Invoke-VerifiedDownload -Url $archive.Url -Path $sourcePath -Operation "$label $tag" -IsArchive -PreviousDigest $(if ($trustPrevious -and $PreviousManifest.ContainsKey($relativeSource)) { $PreviousManifest[$relativeSource].SHA256 } else { $null })
     }
 
     $releaseInfo = Join-Path $folder 'release-info.json'
+    $origins[$releaseInfo] = & $origin $null 'release-info.json' $null
     $releaseTemp = "$releaseInfo.partial"
     $release.Raw | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $releaseTemp -Encoding UTF8
-    Move-Item -LiteralPath $releaseTemp -Destination $releaseInfo -Force | Out-Null
+    Move-FileAtomic -Source $releaseTemp -Destination $releaseInfo
+    # Se reescribe en cada ejecución: sin registrarlo, el manifiesto conserva el
+    # hash viejo y -VerifyOnly lo da por dañado cuando cambia el contador de descargas.
+    $infoHash = Get-Sha256 -Path $releaseInfo
+    Add-Result -File $releaseInfo -Status 'METADATA_SAVED' -LocalSHA256 $infoHash -RemoteSHA256 '' -Message 'Datos del release guardados.'
+    Save-Checkpoint -Path $releaseInfo -LocalSHA256 $infoHash
 }
 
 # -----------------------------------------------------------------------------
@@ -646,8 +1375,20 @@ if (-not $SkipGitMirror) {
     }
     else {
         $mirrorUpdated = $false
+        Set-LastItem 'Git Mirror'
         Write-Log -Message 'Actualizando Git Mirror.'
         try {
+            Clear-GitLeftover
+            if (Test-Path -LiteralPath $MirrorDir) {
+                # Un clone cortado deja una carpeta sin esta línea de configuración:
+                # "remote update" termina bien sin traer nada y parece un repo vacío.
+                $refspec = Invoke-GitCapture -Arguments @('--git-dir', $MirrorDir, 'config', '--get', 'remote.origin.fetch')
+                if ($refspec.ExitCode -ne 0) {
+                    $setAside = '{0}.incompleto_{1}' -f $MirrorDir, (Get-Date -Format 'yyyyMMdd_HHmmss')
+                    Move-Item -LiteralPath $MirrorDir -Destination $setAside
+                    Write-Log -Level WARN -Message "El mirror quedó a medio clonar en una ejecución anterior. Se apartó en $setAside y se clona de nuevo."
+                }
+            }
             if (Test-Path -LiteralPath $MirrorDir) {
                 # Un mirror con el mismo nombre de carpeta puede ser de otro repositorio.
                 $origin = Invoke-GitCapture -Arguments @('-C', $MirrorDir, 'config', '--get', 'remote.origin.url')
@@ -656,18 +1397,7 @@ if (-not $SkipGitMirror) {
                     throw ("El mirror {0} es de {1}, no de {2}. Usá otra carpeta de destino." -f $MirrorDir, $origin.Output.Trim(), $script:Source.CloneUrl)
                 }
             }
-            Invoke-WithRetry -Operation 'Git Mirror' -Action {
-                # Invoke-GitCapture keeps git's stderr progress from becoming a
-                # terminating error when output is redirected (Windows PowerShell 5.1).
-                $gitArgs = if (Test-Path -LiteralPath $MirrorDir) {
-                    @('-C', $MirrorDir, 'remote', 'update', '--prune')
-                }
-                else {
-                    @('clone', '--mirror', $script:Source.CloneUrl, $MirrorDir)
-                }
-                $gitResult = Invoke-GitCapture -Arguments $gitArgs
-                if ($gitResult.ExitCode -ne 0) { throw "Git terminó con código $($gitResult.ExitCode). $($gitResult.Output)" }
-            } | Out-Null
+            Update-GitMirror
             Write-Log -Level SUCCESS -Message 'Git Mirror actualizado.'
             $mirrorUpdated = $true
         }
@@ -680,8 +1410,11 @@ if (-not $SkipGitMirror) {
         # 5b. GIT BUNDLE (solo con un mirror actualizado en esta ejecución)
         # ---------------------------------------------------------------------
         if ($mirrorUpdated) {
+            Set-LastItem 'Git Bundle'
             Write-Log -Message 'Generando Git bundle.'
             try {
+                # El bundle nuevo y su prueba de restauración ocupan, cada uno, lo mismo que el mirror.
+                Assert-FreeSpace -Needed (2 * [long](Get-ChildItem -LiteralPath $MirrorDir -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum) -For 'crear y probar el Git bundle'
                 if (-not (Test-Path -LiteralPath $BundleScript -PathType Leaf)) {
                     throw "No se encontró el generador de bundle: $BundleScript"
                 }
@@ -693,6 +1426,10 @@ if (-not $SkipGitMirror) {
                     'CREATED_VERIFIED' {
                         Write-Log -Level SUCCESS -Message ("Git bundle creado, verificado y restaurado en prueba: {0} ({1} referencias)." -f $BundlePath, $bundleReport.ReferenceCount)
                         Add-Result -File $BundlePath -Status 'BUNDLE_VERIFIED' -LocalSHA256 $bundleReport.SHA256 -RemoteSHA256 '' -Message 'Git bundle verificado con git bundle verify y restauración de prueba.'
+                        # Ya reemplazó al anterior: si se corta antes del manifiesto, que no parezca dañado.
+                        Save-Checkpoint -Path $BundlePath -LocalSHA256 $bundleReport.SHA256
+                        # La limpieza de git, recién con todo conservado y guardado en el bundle.
+                        Invoke-GitCapture -Arguments @('-C', $MirrorDir, '-c', 'gc.autoDetach=false', 'gc', '--auto', '--quiet') | Out-Null
                     }
                     'SKIPPED_EMPTY' {
                         Write-Log -Level WARN -Message 'El repositorio no tiene historial Git; no se generó bundle.'
@@ -719,13 +1456,15 @@ else {
 # -----------------------------------------------------------------------------
 # 6. MANIFIESTO SHA256 (solo archivos finales; excluye logs y manifiesto)
 # -----------------------------------------------------------------------------
+Set-LastItem 'manifiesto SHA256'
 Write-Log -Message 'Generando manifiesto SHA256.'
 $manifestRows = @()
 $resultByPath = @{}
 foreach ($result in $script:Results) {
     $resultByPath[$result.File] = $result
 }
-$filesToManifest = @(Get-ChildItem -LiteralPath $ReleaseDir -File -Recurse)
+# Un .partial suelto es un resto de un corte, no un archivo validado.
+$filesToManifest = @(Get-ChildItem -LiteralPath $ReleaseDir -File -Recurse | Where-Object { $_.Extension -ne '.partial' -or $resultByPath.ContainsKey($_.FullName) })
 if (Test-Path -LiteralPath $BundlePath -PathType Leaf) {
     $filesToManifest += Get-Item -LiteralPath $BundlePath
 }
@@ -751,6 +1490,9 @@ $filesToManifest | ForEach-Object {
     $remoteHash = if ($priorResult -and $priorResult.RemoteSHA256) { $priorResult.RemoteSHA256 } elseif ($priorManifest) { $priorManifest.RemoteSHA256 } else { '' }
     $verification = if ($remoteHash) { $script:Source.ProviderName } elseif ($priorResult) { 'Local' } elseif ($priorManifest -and $priorManifest.Verified) { $priorManifest.Verified } else { 'Unverified' }
 
+    # De dónde salió cada archivo. Si el release ya no está publicado, lo que decía el manifiesto anterior.
+    $from = if ($origins.ContainsKey($_.FullName)) { $origins[$_.FullName] } else { $priorManifest }
+
     $manifestRows += [PSCustomObject]@{
         File         = $relative
         Size         = $_.Length
@@ -759,6 +1501,11 @@ $filesToManifest | ForEach-Object {
         RemoteSHA256 = $remoteHash
         Verified     = $verification
         LastChecked  = (Get-Date).ToString('o')
+        ReleaseTag   = $from.ReleaseTag
+        ReleaseId    = $from.ReleaseId
+        AssetId      = $from.AssetId
+        AssetName    = $from.AssetName
+        Url          = $from.Url
     }
 }
 
@@ -769,7 +1516,9 @@ if (-not (Test-Path -LiteralPath $BundlePath -PathType Leaf) -and $PreviousManif
 
 $manifestTemp = "$ManifestPath.partial"
 $manifestRows | Export-Csv -LiteralPath $manifestTemp -NoTypeInformation -Encoding UTF8
-Move-Item -LiteralPath $manifestTemp -Destination $ManifestPath -Force | Out-Null
+Move-FileAtomic -Source $manifestTemp -Destination $ManifestPath
+# El manifiesto ya incluye todo: el avance no hace más falta.
+if (Test-Path -LiteralPath $CheckpointPath) { Remove-Item -LiteralPath $CheckpointPath -Force }
 
 # -----------------------------------------------------------------------------
 # 7. REPORTE Y RESUMEN
@@ -777,17 +1526,19 @@ Move-Item -LiteralPath $manifestTemp -Destination $ManifestPath -Force | Out-Nul
 $report = [PSCustomObject]@{
     Repository = $script:Source.FullPath
     Provider = $script:Source.Provider
-    Server = $script:Source.Server
+    Server = $script:Source.Server + $script:FormatMark
     StartedAt = $script:StartedAt.ToString('o')
     FinishedAt = (Get-Date).ToString('o')
     Releases = $AllReleases.Count
     Files = $manifestRows.Count
     Failures = $script:Failures.Count
+    HistoryRewrites = $script:HistoryRewrites.ToArray()
+    OtherRefsKept = $script:OtherRefsKept
     Results = $script:Results.ToArray()
     Errors = $script:Failures.ToArray()
 }
 $reportPath = Join-Path $MetadataDir 'backup-report.json'
-$report | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $reportPath -Encoding UTF8
+Save-JsonFile -Object $report -Path $reportPath -Depth 10
 
 $totalSize = (Get-ChildItem -LiteralPath $ReleaseDir -File -Recurse | Measure-Object -Property Length -Sum).Sum
 Write-Log -Message "Finalizado. Releases: $($AllReleases.Count); archivos: $($manifestRows.Count); tamaño: $([math]::Round($totalSize / 1GB, 2)) GB; errores: $($script:Failures.Count)."
@@ -795,10 +1546,26 @@ Write-Log -Message "Manifiesto: $ManifestPath"
 Write-Log -Message "Reporte: $reportPath"
 Write-Log -Message "Log: $script:LogFile"
 
+# La lista de repositorios lee este número al terminar cada uno.
+$global:BackupHistoryRewrites = $script:HistoryRewrites.Count
+if ($script:HistoryRewrites.Count -gt 0) {
+    Write-Log -Level WARN -Message ("HISTORIA REESCRITA EN EL SERVIDOR: {0} ramas o tags. La versión anterior quedó conservada; ver {1}" -f $script:HistoryRewrites.Count, (Join-Path $BaseDir 'HISTORIA-REESCRITA.txt'))
+}
+
 if ($script:Failures.Count -gt 0) {
     Write-Log -Level WARN -Message 'El backup terminó con errores. Revisá backup-report.json y el log.'
-    exit 1
+    Exit-Backup 1 "terminó con $($script:Failures.Count) errores"
 }
 
 Write-Log -Level SUCCESS -Message 'BACKUP COMPLETADO SIN ERRORES.'
-exit 0
+Exit-Backup 0 'backup completado'
+}
+catch {
+    $script:ExitCode = 1
+    $script:ExitReason = "error no previsto: $($_.Exception.Message)"
+    throw
+}
+finally {
+    Write-RunClosure
+    if ($script:RunLock) { $script:RunLock.Dispose() }
+}

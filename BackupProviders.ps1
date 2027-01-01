@@ -48,11 +48,13 @@ function Get-UniqueAssetName {
     # Dos assets con el mismo nombre en un release no pueden pisarse entre sí.
     param([string]$Name, [hashtable]$Used)
     $candidate = $Name; $n = 2
-    while ($Used.ContainsKey($candidate.ToLowerInvariant())) {
+    # También se reserva "<nombre>.partial", que se usa durante la descarga.
+    while ($Used.ContainsKey($candidate.ToLowerInvariant()) -or $Used.ContainsKey("$candidate.partial".ToLowerInvariant())) {
         $candidate = '{0} ({1}){2}' -f [IO.Path]::GetFileNameWithoutExtension($Name), $n, [IO.Path]::GetExtension($Name)
         $n++
     }
     $Used[$candidate.ToLowerInvariant()] = $true
+    $Used["$candidate.partial".ToLowerInvariant()] = $true
     return $candidate
 }
 
@@ -291,7 +293,7 @@ function Get-PagedResults {
         $url = & $UrlForPage $page
         Write-Log -Message "Consultando releases, página $page."
         $response = Invoke-WithRetry -Operation "API releases página $page" -Action {
-            Invoke-RestMethod -Uri $url -Headers $Source.Headers
+            Invoke-RestMethod -Uri $url -Headers $Source.Headers @script:WebLimits
         }
         $items = @($response | Where-Object { $null -ne $_ })
         $all += $items
@@ -303,11 +305,14 @@ function Get-PagedResults {
 
 function ConvertFrom-GitHubRelease {
     param($Release)
+    # Windows no distingue mayúsculas: App.zip y app.zip serían el mismo archivo.
+    $used = @{}
     $assets = foreach ($asset in @($Release.assets)) {
+        if (-not $asset) { continue }
         $digest = $null
         if ($asset.digest -match '^sha256:([a-fA-F0-9]{64})$') { $digest = $Matches[1].ToLowerInvariant() }
         elseif ($asset.digest) { Write-Log -Level WARN -Message "Digest no reconocido para $($asset.name): $($asset.digest)" }
-        [PSCustomObject]@{ Name = [IO.Path]::GetFileName($asset.name); Url = $asset.browser_download_url; Size = [long]$asset.size; Digest = $digest; Optional = $false }
+        [PSCustomObject]@{ Name = (Get-UniqueAssetName -Name (ConvertTo-SafeFileName $asset.name -Fallback ('asset-{0}' -f $asset.id)) -Used $used); Url = $asset.browser_download_url; Size = [long]$asset.size; Digest = $digest; Optional = $false; Id = $asset.id; PublishedName = $asset.name }
     }
     $date = Get-SortDateValue $Release.published_at $Release.created_at
     return [PSCustomObject]@{
@@ -331,7 +336,7 @@ function ConvertFrom-GiteaRelease {
         # Los adjuntos externos (Forgejo) informan tamaño 0: no se valida el tamaño.
         $size = if (($null -ne $asset.size) -and ([long]$asset.size -gt 0) -and ($asset.type -ne 'external')) { [long]$asset.size } else { $null }
         $name = Get-UniqueAssetName -Name (ConvertTo-SafeFileName $asset.name -Fallback ('asset-{0}' -f $asset.id)) -Used $used
-        [PSCustomObject]@{ Name = $name; Url = $asset.browser_download_url; Size = $size; Digest = $null; Optional = $false }
+        [PSCustomObject]@{ Name = $name; Url = $asset.browser_download_url; Size = $size; Digest = $null; Optional = $false; Id = $asset.id; PublishedName = $asset.name }
     }
     $sources = @()
     if ($Release.zipball_url) { $sources += [PSCustomObject]@{ FileName = 'source-code.zip'; Url = $Release.zipball_url } }
@@ -363,7 +368,7 @@ function ConvertFrom-GitLabRelease {
         $name = Get-UniqueAssetName -Name $name -Used $used
         # Los links de tipo runbook o image suelen ser páginas, no descargas: un fallo no cuenta como error.
         $optional = ($link.link_type -in @('runbook', 'image'))
-        [PSCustomObject]@{ Name = $name; Url = $url; Size = $null; Digest = $null; Optional = $optional }
+        [PSCustomObject]@{ Name = $name; Url = $url; Size = $null; Digest = $null; Optional = $optional; Id = $link.id; PublishedName = $link.name }
     }
     $sources = foreach ($archive in @($Release.assets.sources)) {
         if (-not $archive -or -not $archive.format -or -not $archive.url) { continue }

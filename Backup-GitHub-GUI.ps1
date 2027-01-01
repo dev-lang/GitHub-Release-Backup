@@ -548,6 +548,7 @@ function Start-Run([string]$Mode) {
     }
     $script:LastBackupFolder = $null
     $script:LastRunRoot = $null
+    $script:HistoryRewritten = $false
     $script:LastRunWasList = [bool]$inputValues.List
     $runLabel = if ($inputValues.PastedCount -gt 0) { '{0} repositorios pegados' -f $inputValues.PastedCount } elseif ($inputValues.List) { 'lista ' + [IO.Path]::GetFileName($inputValues.List) } else { '{0}/{1}' -f $inputValues.Repo.Owner, $inputValues.Repo.Repo }
     $runFileLabel = if ($inputValues.PastedCount -gt 0) { 'lista_pegada' } elseif ($inputValues.List) { 'lista_' + [IO.Path]::GetFileNameWithoutExtension($inputValues.List) } else { '{0}_{1}' -f $inputValues.Repo.Owner, $inputValues.Repo.Repo }
@@ -605,7 +606,7 @@ function Complete-Run {
     Set-Running $false
 
     if ($script:Cancelled) {
-        Add-LogLine '=== Cancelado. Las descargas incompletas (.partial) se reintentan en la próxima ejecución. ==='
+        Add-LogLine ('=== Cancelado. Las descargas incompletas (.partial) se reintentan en la próxima ejecución. ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ===')
         Add-LogFileHint
         Set-Status 'Cancelado.' ([System.Drawing.Color]::DarkOrange)
         $script:Cancelled = $false
@@ -614,8 +615,13 @@ function Complete-Run {
 
     switch ($exitCode) {
         0 {
-            $message = if ($script:CurrentMode -eq 'Verify') { 'Verificación correcta: todos los archivos están bien.' } else { 'Backup completado sin errores.' }
-            Set-Status $message ([System.Drawing.Color]::ForestGreen)
+            if ($script:HistoryRewritten) {
+                Set-Status 'Backup completo. Alguien reescribió o borró historia en el servidor: la versión anterior quedó conservada (ver HISTORIA-REESCRITA.txt).' ([System.Drawing.Color]::DarkOrange)
+            }
+            else {
+                $message = if ($script:CurrentMode -eq 'Verify') { 'Verificación correcta: todos los archivos están bien.' } else { 'Backup completado sin errores.' }
+                Set-Status $message ([System.Drawing.Color]::ForestGreen)
+            }
         }
         2 {
             Set-Status 'La verificación encontró archivos faltantes o modificados (código 2). Revisá el registro.' ([System.Drawing.Color]::Firebrick)
@@ -624,7 +630,7 @@ function Complete-Run {
             Set-Status ("Terminó con errores (código {0}). Revisá el registro." -f $exitCode) ([System.Drawing.Color]::Firebrick)
         }
     }
-    Add-LogLine ("=== Fin (código de salida {0}) ===" -f $exitCode)
+    Add-LogLine ("=== Fin (código de salida {0}) {1:yyyy-MM-dd HH:mm:ss} ===" -f $exitCode, (Get-Date))
     Add-LogFileHint
 }
 
@@ -636,6 +642,7 @@ $timer.Add_Tick({
             # La carpeta real del backup la informa el script ("Destino: ...").
             if (-not $line.IsError -and $line.Text -match '\[INFO\] Destino: (.+)$') { $script:LastBackupFolder = $Matches[1].Trim() }
             if (-not $line.IsError -and $line.Text -match '\[INFO\] Carpeta de esta copia: (.+)$') { $script:LastRunRoot = $Matches[1].Trim() }
+            if (-not $line.IsError -and $line.Text -match 'HISTORIA REESCRITA') { $script:HistoryRewritten = $true }
             if ($line.IsError) { Add-LogLine ('[stderr] ' + $line.Text) } else { Add-LogLine $line.Text }
         }
         if ($result.Finished) { Complete-Run }
@@ -735,6 +742,7 @@ $form.Add_FormClosing({
 
 $script:Cancelled = $false
 $script:IsRunning = $false
+$script:HistoryRewritten = $false
 $script:LastLogFilePath = $null
 $script:LastBackupFolder = $null
 $script:LastRunRoot = $null

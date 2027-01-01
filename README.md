@@ -39,6 +39,7 @@ Platform-specific code lives in `BackupProviders.ps1`; downloads, verification, 
 - Generates a SHA256 manifest and a JSON execution report.
 - Provides a local verification mode to detect missing or modified backup files.
 - Backs up a list of repositories (TXT or CSV) in one run, continuing when one fails, with a global report.
+- Never loses history on a force push: when a branch or tag is rewritten or deleted on the server, the previous version is kept in the same mirror and bundle, and you are told about it.
 - Optionally writes each run to a new time-stamped folder, so a later force push cannot overwrite an earlier copy.
 
 ## Requirements
@@ -46,7 +47,7 @@ Platform-specific code lives in `BackupProviders.ps1`; downloads, verification, 
 - Windows 10 or Windows 11.
 - Windows PowerShell 5.1 or PowerShell 7+.
 - Internet connection.
-- Git for Windows (optional; required for the Git mirror and the Git bundle).
+- Git for Windows 2.29 or later (optional; required for the Git mirror and the Git bundle).
 - `BackupProviders.ps1` and `New-GitBundle.ps1` in the same folder as `Backup-GitHub.ps1`.
 
 Public repositories can be backed up without an account or token. Each platform's API rate limits still apply.
@@ -118,7 +119,42 @@ https://git.example.com/team/app,Gitea,
 https://example.com/gitlab/group/project,GitLab,https://example.com/gitlab
 ```
 
-Each repository is backed up in turn with the same options (`-Destination`, `-SkipGitMirror`, `-Snapshot`, retries); if one fails, the rest continue. Repeated URLs are skipped. A summary and `list-reports\list_YYYYMMDD_HHMMSS.json` are written in the destination, and the exit code is `1` if any repository failed, `2` if any verification failed, otherwise `0`. `-VerifyOnly` works with lists too. Repositories with the same name must go to different destinations (see Backup layout).
+Each repository is backed up in turn with the same options (`-Destination`, `-SkipGitMirror`, `-Snapshot`, retries); if one fails, the rest continue. Repeated URLs are skipped. A summary and `list-reports\list_YYYYMMDD_HHMMSS.json` are written in the destination, and the exit code is `1` if any repository failed, `2` if any verification failed, otherwise `0`. `-VerifyOnly` works with lists too; its summary and report go to the `logs` folder next to the scripts, not to the destination. Repositories with the same name must go to different destinations (see Backup layout).
+
+### Rewritten history (force push)
+
+Running the backup again in the same folder never drops a commit, branch or tag that was already backed up. If someone rewrites or deletes a branch or a tag on the server, the backup:
+
+1. Keeps the previous version inside the same mirror and the same `.bundle`, as `refs/respaldo/<heads|tags>/<name>/<commit>`.
+2. Replaces the previous bundle only after checking that the new one contains everything the old one had.
+3. Tells you: a warning in the log, an orange status in the graphical interface, a note in the list summary, `HistoryRewrites` in `backup-report.json`, and an entry in `HISTORIA-REESCRITA.txt` in the backup folder. The exit code is still `0`.
+
+Only the difference is stored, not another full copy. Pull request references are kept as well, but only their number is reported.
+
+To recover a previous version, take its name from `HISTORIA-REESCRITA.txt`:
+
+```powershell
+git clone "D:\GitHub-Backups\Hello-World\Hello-World.bundle" C:\temp\rescue
+git -C C:\temp\rescue fetch origin "refs/respaldo/heads/main/0123456789ab:refs/heads/rescue"
+git -C C:\temp\rescue switch rescue
+```
+
+To list everything that is kept: `git bundle list-heads Hello-World.bundle`.
+
+Limits: it cannot keep what appears and disappears on the server between two runs, or what was lost before the first backup with this version. There is one mirror and one bundle, so if both are damaged the kept history is lost; use `-Snapshot` or a copy on another disk for critical repositories.
+
+Older versions of this script do not know about the kept history. Once a folder has been updated, they refuse to run on it (versions from before the multi-platform support do not check, so do not use them on the same folder).
+
+**Removing something on purpose** (for example, a leaked password): kept history also keeps it. Delete each kept reference that contains the commit, set the bundle aside, clean the mirror and run the backup again:
+
+```powershell
+$m = "D:\GitHub-Backups\Hello-World-git-mirror.git"
+git -C $m for-each-ref --contains <commit> refs/respaldo
+git -C $m update-ref -d <kept reference>
+Rename-Item "D:\GitHub-Backups\Hello-World\Hello-World.bundle" "Hello-World.bundle.purge"
+git -C $m gc --prune=now
+# Run the backup and -VerifyOnly; then delete Hello-World.bundle.purge
+```
 
 ### Keep every copy: new time-stamped folder
 
@@ -126,7 +162,7 @@ Each repository is backed up in turn with the same options (`-Destination`, `-Sk
 .\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -Snapshot
 ```
 
-`-Snapshot` creates a new folder named `DDMMYYYYHHMMSSmmm` (day, month, year, hours, minutes, seconds and milliseconds, for example `26122026144308111`) inside `-Destination` and puts the whole backup there, including a new Git mirror and bundle. Earlier copies are never touched, so if someone later force-pushes or deletes history, the older copy still has it. Each snapshot downloads everything again and uses its own disk space. With `-RepositoryList`, the whole list goes into the same snapshot folder. To verify a snapshot, pass its folder as `-Destination` with `-VerifyOnly`.
+`-Snapshot` creates a new folder named `DDMMYYYYHHMMSSmmm` (day, month, year, hours, minutes, seconds and milliseconds, for example `26122026144308111`) inside `-Destination` and puts the whole backup there, including a new Git mirror and bundle. Earlier copies are never touched. It is not needed to survive a force push (see above); use it when you want fully independent copies. Each snapshot downloads everything again and uses its own disk space. With `-RepositoryList`, the whole list goes into the same snapshot folder. To verify a snapshot, pass its folder as `-Destination` with `-VerifyOnly`.
 
 ### Run from cmd or a shortcut
 
@@ -174,6 +210,8 @@ The retry delay grows exponentially and honors the platform's `Retry-After` / ra
 
 When the backup contains a Git bundle, `-VerifyOnly` also runs `git bundle verify`, restores the bundle into a temporary repository and checks it with `git fsck` (requires Git; if the backup has a bundle and Git is not installed, verification fails with exit code `2`). `git bundle verify` alone only checks the bundle header and references, not the packed data.
 
+Verification never writes to the backup folder, so it also works on read-only media. Its log goes to `logs\verify_YYYYMMDD_HHMMSS_<repo>.log` next to the scripts (or to `%LOCALAPPDATA%\GitHub-Release-Backup\logs`), and the test restore uses the Windows temporary folder. If there is not enough space there, the restore is skipped with a warning and the bundle is checked by its SHA256; set the `TEMP` variable to another drive to run it.
+
 ### Restore a repository from the bundle
 
 ```powershell
@@ -211,9 +249,13 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 
 - GitHub's REST API may provide a `sha256:` digest for release assets. When present, the script compares the downloaded file with that digest before accepting it.
 - GitHub does not provide the same remote digest for generated source ZIP/TAR.GZ archives. Their local SHA256 is recorded in the manifest and used to validate subsequent local copies.
-- The manifest distinguishes platform-verified asset hashes from local-only hashes.
+- The manifest distinguishes platform-verified asset hashes from local-only hashes, and records the tag, release ID, asset ID, published name and URL of each file.
 - GitLab release links can point to any website and GitLab does not report their size; they are downloaded as published, without size or remote digest validation.
 - Downloads are written to `.partial` files. A failed or interrupted transfer is not promoted to the final filename. Run the script again to retry failed items; already completed and verified files are retained.
+- Progress is saved file by file in `metadata/checkpoint.jsonl` while a backup runs, and removed when the manifest is written. After an interruption, files that were already validated are not downloaded again, even if the platform does not publish their hash. To resume an interrupted `-Snapshot`, pass its folder as `-Destination` without `-Snapshot`.
+- Only one backup at a time can use a folder; a second one stops with an error. Free disk space is checked before each download and before the bundle is created. A connection that stays silent for 5 minutes is cut and retried.
+- Every log ends with a `FIN.` line: exit code, reason, last item and duration. If the process was killed, the next run adds that line to the old log.
+- `PROBAR.cmd` runs every test with a double click and writes `RESULTADO.txt`: interrupted downloads (without internet), a real repository downloaded in one go and in pieces with every SHA256 compared, a force push on a local repository, and the graphical interface driving itself. It only uses a temporary folder.
 - Recovery is file-level, not byte-range resume: an interrupted `.partial` download is restarted on the next run.
 - `-VerifyOnly` verifies the local backup against its saved manifest. It does not prove that a source archive still matches a remote tag that may have moved.
 - The Git bundle is created from the mirror with `git bundle create --all`, then checked with `git bundle verify`, restored into a temporary repository and compared reference by reference. Only then does it replace the previous bundle; if any step fails, the previous bundle is kept and the failure is recorded in the report.
@@ -221,7 +263,7 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 - A repository without Git history is reported as `SKIPPED_EMPTY` and is not treated as an error. A failed bundle step is reported as `FAILED` in `git-bundle-report.json` and counts as a backup error.
 - If a bundle recorded in the manifest goes missing, the next backup reports it as an error and `-VerifyOnly` keeps flagging it.
 - The bundle includes every reference of the mirror, including pull/merge request heads (`refs/pull/*` on GitHub and Gitea, `refs/merge-requests/*` on GitLab).
-- The test restore and `-VerifyOnly` create a temporary repository next to the bundle, so the backup drive needs free space roughly equal to the bundle size.
+- The test restore during a backup creates a temporary repository next to the bundle, so the backup drive needs free space roughly equal to the bundle size. `-VerifyOnly` uses the Windows temporary folder instead.
 - SHA256 detects accidental changes or corruption; it is not a publisher signature and does not prove that software is trustworthy.
 
 ## Roadmap
@@ -237,6 +279,7 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 - [ ] Git LFS and Wiki backup.
 - [x] Bulk backup of multiple repositories from TXT or CSV lists, with a global report.
 - [x] Optional time-stamped copies that keep earlier backups untouched.
+- [x] Rewritten or deleted branches and tags are kept, with a notice.
 - [ ] Optional GitHub Actions integration.
 
 ## License

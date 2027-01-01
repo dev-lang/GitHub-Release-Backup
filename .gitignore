@@ -1,2 +1,5 @@
 # Logs written by the graphical interface
 logs/
+
+# Written by PROBAR.cmd
+RESULTADO.txt
