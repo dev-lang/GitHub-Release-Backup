@@ -39,6 +39,7 @@ Platform-specific code lives in `BackupProviders.ps1`; downloads, verification, 
 - Generates a SHA256 manifest and a JSON execution report.
 - Provides a local verification mode to detect missing or modified backup files.
 - Compares an existing backup with what is published now, without downloading or changing anything.
+- Compares two folders file by file by SHA256, without changing either of them, and writes a detailed report.
 - Backs up a list of repositories (TXT or CSV) in one run, continuing when one fails, with a global report.
 - Never loses history on a force push: when a branch or tag is rewritten or deleted on the server, the previous version is kept in the same mirror and bundle, and you are told about it.
 - Shows the latest release and the last commit of each repository before starting, to choose what to download.
@@ -51,7 +52,7 @@ Platform-specific code lives in `BackupProviders.ps1`; downloads, verification, 
 - Windows PowerShell 5.1 or PowerShell 7+.
 - Internet connection.
 - Git for Windows 2.29 or later (optional; required for the Git mirror and the Git bundle).
-- `BackupProviders.ps1` and `New-GitBundle.ps1` in the same folder as `Backup-GitHub.ps1`.
+- `BackupProviders.ps1` and `New-GitBundle.ps1` in the same folder as `Backup-GitHub.ps1`. `Compare-Folders.ps1` works on its own.
 
 Public repositories can be backed up without an account or token. Each platform's API rate limits still apply.
 
@@ -65,9 +66,10 @@ Double-click `Backup-GitHub-GUI.cmd` (or run `Backup-GitHub-GUI.ps1`) to open a 
 - Set the Git mirror/bundle, new time-stamped copy, fast download and retry options.
 - Choose what to download from the latest release and last commit of each repository.
 - Run a backup, verify an existing one or compare it with the server, and follow the live output.
+- Compare two folders by content (**Comparar carpetas...**) and open the report.
 - Cancel a running backup and open the backup folder.
 
-The interface runs `Backup-GitHub.ps1` in a separate PowerShell process, so it does exactly what the command line does and the window stays responsive. Keep all `.ps1` and `.cmd` files in the same folder. Each run's output is also saved to `logs\gui_YYYYMMDD_HHMMSS_<mode>_<owner>_<repo>.log` next to the scripts (or in `%LOCALAPPDATA%\GitHub-Release-Backup\logs` if that folder is not writable); use **Abrir registro (.log)** to open it. The last values used are saved in `%APPDATA%\GitHub-Release-Backup\gui-settings.json`.
+The interface runs `Backup-GitHub.ps1` or `Compare-Folders.ps1` in a separate PowerShell process, so it does exactly what the command line does and the window stays responsive. Keep all `.ps1` and `.cmd` files in the same folder. Each run's output is also saved to `logs\gui_YYYYMMDD_HHMMSS_<mode>_<owner>_<repo>.log` next to the scripts (or in `%LOCALAPPDATA%\GitHub-Release-Backup\logs` if that folder is not writable); use **Abrir registro (.log)** to open it. The last values used are saved in `%APPDATA%\GitHub-Release-Backup\gui-settings.json`.
 
 ## Usage
 
@@ -260,6 +262,42 @@ What can be compared depends on what the platform publishes, and the log says wh
 
 Use `-VerifyOnly` to check the backup without a connection, including the test restore of the Git bundle.
 
+### Compare two folders
+
+```powershell
+.\Compare-Folders.ps1 -FolderA "D:\GitHub-Backups\Hello-World" -FolderB "E:\Copy\Hello-World"
+```
+
+From cmd: `Compare-Folders.cmd "D:\GitHub-Backups\Hello-World" "E:\Copy\Hello-World"`. In the window: **Comparar carpetas...** It needs no connection: use it for two copies of your own, such as the PC and the NAS, or two time-stamped copies. To check a backup against what is published now, see [Compare an existing backup with the server](#compare-an-existing-backup-with-the-server).
+
+It works with any two folders, not only backups. Every file in both folders, including subfolders and hidden files, is read and compared by SHA256; dates are shown but do not count. It only reads: nothing is written, moved or deleted in either folder.
+
+In backups made by `Backup-GitHub.ps1`, each kind of file is judged on its own, because not all of them should be equal:
+
+| Kind | What is expected |
+|---|---|
+| Release assets | The author publishes them once, so the hash should never change. **Any different hash is reported as an alert.** |
+| Source code ZIP/TAR.GZ | The platform generates them on each download, so the bytes can change while the code is the same. The files inside are compared. |
+| Git bundle and mirror | Git can pack the same history into different bytes. Branches, tags and commits are compared, and both copies are checked for damage. The mirror check needs Git. |
+| Release data | `release-info.json` and `releases-index.json`, ignoring the download counter. |
+| Other files | Everything else, by hash. |
+| Backup records | Logs, reports, manifests, the history note and leftovers of interrupted runs. Each run writes its own, so they are listed but never counted. |
+
+For every file that changed, the report says:
+
+- **Which copy changed.** Each backup records the hash of what it downloaded and the hash published by the platform. With that, the report tells apart a file altered or damaged on disk after the backup from a file that was replaced on the site between both backups.
+- **What changed.** Line by line for text; files added, removed and changed inside ZIP and TAR.GZ files (also line by line for small text files); first different byte and amount of changes for other binaries.
+- **How the history changed.** New commits, rewritten branches (force push) and moved tags. If one copy went through a force push, the report shows where it keeps the previous version, and warns when deleting that copy would lose it. For source archives, the commit they were generated from.
+
+It also warns when the last backup of either folder was interrupted, ended with errors or is still running.
+
+Two reports are saved next to the scripts, in `logs\` (or in `%LOCALAPPDATA%\GitHub-Release-Backup\logs`), never inside the compared folders:
+
+- `carpetas_YYYYMMDD_HHMMSS_mmm.html`: opens in the browser, with every file and the size, date and SHA256 in both folders. It can be searched and filtered. **Abrir informe** opens it from the window.
+- `carpetas_YYYYMMDD_HHMMSS_mmm.csv`: the same list for Excel, without the line-by-line detail.
+
+Exit code `0` means same content, `2` means there is something to review, and `1` means an error or that something could not be read. Links to other folders are not followed and empty folders are not compared. TAR.BZ2 files cannot be opened, so they are compared only by hash.
+
 ### Restore a repository from the bundle
 
 ```powershell
@@ -303,7 +341,7 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 - Progress is saved file by file in `metadata/checkpoint.jsonl` while a backup runs, and removed when the manifest is written. After an interruption, files that were already validated are not downloaded again, even if the platform does not publish their hash. To resume an interrupted `-Snapshot`, pass its folder as `-Destination` without `-Snapshot`.
 - Only one backup at a time can use a folder; a second one stops with an error. Free disk space is checked before each download and before the bundle is created. A connection that stays silent for 5 minutes is cut and retried.
 - Every log ends with a `FIN.` line: exit code, reason, last item and duration. If the process was killed, the next run adds that line to the old log.
-- `PROBAR.cmd` runs every test with a double click and writes `RESULTADO.txt`: interrupted downloads (without internet), a real repository downloaded in one go and in pieces with every SHA256 compared, a force push on a local repository, and the graphical interface driving itself. It only uses a temporary folder.
+- `PROBAR.cmd` runs every test with a double click and writes `RESULTADO.txt`: interrupted downloads (without internet), a real repository downloaded in one go and in pieces with every SHA256 compared, a force push on a local repository, folder comparisons, and the graphical interface driving itself. It only uses a temporary folder.
 - Recovery is file-level, not byte-range resume: an interrupted `.partial` download is restarted on the next run.
 - `-VerifyOnly` verifies the local backup against its saved manifest. It does not prove that a source archive still matches a remote tag that may have moved.
 - The Git bundle is created from the mirror with `git bundle create --all`, then checked with `git bundle verify`, restored into a temporary repository and compared reference by reference. Only then does it replace the previous bundle; if any step fails, the previous bundle is kept and the failure is recorded in the report.
@@ -331,6 +369,7 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 - [x] Latest release and last commit of each repository before downloading, to choose which ones.
 - [x] Comparison of an existing backup with the server.
 - [x] Parallel download of GitHub release files.
+- [x] Comparison of two folders by content and SHA256.
 - [ ] Optional GitHub Actions integration.
 
 ## License

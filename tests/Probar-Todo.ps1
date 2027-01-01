@@ -17,6 +17,7 @@
 #      Compara el SHA256 de cada archivo y el contenido de Git. También la consulta
 #      previa (último release y último commit).
 #      Y la comparación con el servidor, con un archivo dañado y otro borrado a propósito.
+#      Por último, compara las dos copias entre sí.
 #   3. Force push en un repositorio local: no se tiene que perder nada.
 #   4. La ventana real, manejada sola.
 #
@@ -91,7 +92,7 @@ function Invoke-ForcePush([string]$Dir, [string]$Text) {
 # Uso interno: manejar la ventana (proceso aparte)
 # -----------------------------------------------------------------------------
 if ($Window) {
-    $global:WT = @{ Step = 0; Running = $false; Limit = (Get-Date).AddMinutes(6); Out = (Join-Path $Work 'ventana.txt'); Server = (Join-Path $Work 'servidor'); Dest = (Join-Path $Work 'con espacio') }
+    $global:WT = @{ Step = 0; Running = $false; Limit = (Get-Date).AddMinutes(6); Out = (Join-Path $Work 'ventana.txt'); Server = (Join-Path $Work 'servidor'); Dest = (Join-Path $Work 'con espacio'); Copy = (Join-Path $Work 'copia') }
     function global:Write-WindowResult([bool]$Ok, [string]$Text) {
         [IO.File]::AppendAllText($global:WT.Out, ("{0}|{1}`n" -f $(if ($Ok) { 'OK' } else { 'FALLA' }), $Text))
     }
@@ -100,7 +101,7 @@ if ($Window) {
         # configuración va a una carpeta temporal para no pisar la del usuario.
         $copy = Join-Path $Work 'scripts'
         New-Item -ItemType Directory -Force -Path $copy, (Join-Path $Work 'config') | Out-Null
-        foreach ($name in 'Backup-GitHub.ps1', 'BackupProviders.ps1', 'New-GitBundle.ps1') { Copy-Item -LiteralPath (Join-Path $Root $name) -Destination $copy }
+        foreach ($name in 'Backup-GitHub.ps1', 'BackupProviders.ps1', 'New-GitBundle.ps1', 'Compare-Folders.ps1') { Copy-Item -LiteralPath (Join-Path $Root $name) -Destination $copy }
         $source = [IO.File]::ReadAllText((Join-Path $Root 'Backup-GitHub-GUI.ps1'))
         $show = '[void]$form.ShowDialog()'
         if (-not $source.Contains($show)) { throw 'No se encontró dónde se abre la ventana.' }
@@ -127,6 +128,13 @@ if ($Window) {
                 $btnAccept.PerformClick()
                 return
             }
+            if ($t.Running -and (Get-Variable boxA -ErrorAction SilentlyContinue)) {
+                # Está abierta la ventana para elegir las dos carpetas.
+                $boxA.Text = $t.Dest
+                $boxB.Text = $t.Copy
+                $accept.PerformClick()
+                return
+            }
             if (-not $btnBackup.Enabled) { return }
             if ($t.Running) {
                 $t.Running = $false
@@ -139,6 +147,7 @@ if ($Window) {
                     3 { Write-WindowResult ($status -eq 'Backup completado sin errores.' -and $color -eq 'ForestGreen') "otra vez, sin cambios en el servidor: $status" }
                     4 { Write-WindowResult ($status -like 'Tu backup tiene todo lo publicado*' -and $color -eq 'ForestGreen') "botón Comparar con el servidor: $status" }
                     5 { Write-WindowResult ($status -like 'Hay diferencias*' -and $color -eq 'DarkOrange') "botón Comparar, después de otro force push: $status" }
+                    6 { Write-WindowResult ($status -match '^(MISMO CONTENIDO|IGUALES)' -and $color -eq 'ForestGreen' -and $btnOpenReport.Visible) "botón Comparar carpetas, con una copia: $status" }
                 }
                 if ($color -eq 'Firebrick') { Write-WindowResult $false ("registro de la ventana:`n" + $txtLog.Text).Replace("`n", ' / ') }
                 $t.Step++
@@ -150,7 +159,8 @@ if ($Window) {
                 $chkFast.Checked = $true
             }
             if ($t.Step -in @(2, 5)) { Invoke-ForcePush $t.Server "ventana $($t.Step)" }
-            if ($t.Step -ge 6) {
+            if ($t.Step -eq 6) { Copy-Item -LiteralPath $t.Dest -Destination $t.Copy -Recurse }
+            if ($t.Step -ge 7) {
                 $global:WindowTimer.Stop()
                 Write-WindowResult ($txtLog.Text -match '(?m)^=== Fin \(código de salida \d\) \d{4}-\d\d-\d\d \d\d:\d\d:\d\d ===') 'el registro de la ventana cierra con fecha y hora'
                 Write-WindowResult $true 'FIN'
@@ -158,7 +168,7 @@ if ($Window) {
                 return
             }
             $t.Running = $true
-            switch ($t.Step) { 1 { $btnVerify.PerformClick() } { $_ -ge 4 } { $btnCompare.PerformClick() } default { $btnBackup.PerformClick() } }
+            switch ($t.Step) { 1 { $btnVerify.PerformClick() } { $_ -in @(4, 5) } { $btnCompare.PerformClick() } 6 { $btnFolders.PerformClick() } default { $btnBackup.PerformClick() } }
         }
         catch {
             $global:WindowTimer.Stop()
@@ -265,6 +275,21 @@ function Assert-Compare([string[]]$Arguments, [string]$Destination, [int]$Expect
     Assert-That $ok "$Message (código $($process.ExitCode)): $result"
     if (-not $ok) { foreach ($line in @($absent | ForEach-Object { "          no apareció: $_" }) + (Get-Problem $process)) { Write-Line $line } }
     Assert-That (@(Compare-Map $before (Get-Snapshot $Destination)).Count -eq 0) "$Message`: no cambió nada en la carpeta"
+}
+
+function Assert-Folders([string]$FolderA, [string]$FolderB, [int]$Expected, [string[]]$Mentions, [string]$Message) {
+    # Comparar dos carpetas: código y líneas esperadas, sin tocar ninguna.
+    $before = @((Get-Snapshot $FolderA), (Get-Snapshot $FolderB))
+    $process = Start-Hidden @((Join-Path $Root 'Compare-Folders.ps1'), '-FolderA', $FolderA, '-FolderB', $FolderB)
+    Wait-Done $process 20
+    $plain = $process.OutText.Result -replace ([string][char]27 + '\[[0-9;?]*[A-Za-z]'), '' -replace '[^\x00-\x7F]+', '?'
+    $absent = @($Mentions | Where-Object { -not $plain.Contains(($_ -replace '[^\x00-\x7F]+', '?')) })
+    $result = if ($process.OutText.Result -match '\] RESULTADO: ([^.]+\.)') { $Matches[1] } else { 'sin resultado' }
+    $ok = $process.ExitCode -eq $Expected -and $absent.Count -eq 0
+    Assert-That $ok "$Message (código $($process.ExitCode)): $result"
+    if (-not $ok) { foreach ($line in @($absent | ForEach-Object { "          no apareció: $_" }) + (Get-Problem $process)) { Write-Line $line } }
+    Assert-That (@(Compare-Map $before[0] (Get-Snapshot $FolderA)).Count + @(Compare-Map $before[1] (Get-Snapshot $FolderB)).Count -eq 0) "$Message`: no cambió nada en ninguna de las dos"
+    if ($plain -match '\] INFORME: .*[\\/](carpetas_[0-9_]+\.html)') { $script:LastReport = $Matches[1] }
 }
 
 function Assert-Backup([string[]]$Arguments, [string]$Message) {
@@ -484,6 +509,8 @@ function Test-RealRepository {
         Assert-VerifyOnly ($common + @('-Destination', $item[1])) $item[1] "Verificar, $($item[0])"
     }
 
+    if ($names.Count -eq 0) { Assert-Folders $one $two 0 @('MISMO CONTENIDO') 'Comparar carpetas, las dos copias' }
+
     # Comparar con el servidor: primero tal cual, y después con un archivo dañado y otro borrado a propósito.
     Assert-Compare ($common + @('-Destination', $one)) $one 0 @('tu backup tiene todo lo publicado') 'Comparar con el servidor'
     $assets = @($a.Keys | Where-Object { $_ -match '[\\/]assets[\\/]' } | Sort-Object)
@@ -493,6 +520,8 @@ function Test-RealRepository {
     [IO.File]::WriteAllBytes((Join-Path $releases $assets[0]), $bytes)
     Remove-Item -LiteralPath (Join-Path $releases $assets[-1]) -Force
     Assert-Compare ($common + @('-Destination', $one)) $one 2 @("DAÑADO: $(Join-Path 'releases' $assets[0])", "FALTA: $(Join-Path 'releases' $assets[-1])", 'faltan: 1; dañados: 1') 'Comparar, con un archivo dañado y otro borrado a propósito'
+    Assert-Folders $one $two 2 @('CAMBIARON RELEASES. 1 de ', 'Cambió la copia de A', '1 solo en B') 'Comparar carpetas, con ese daño en una'
+    if ($script:LastReport) { Write-Line "  Ese informe quedó para que lo mires: logs\$($script:LastReport)" }
 }
 
 # -----------------------------------------------------------------------------
@@ -506,12 +535,15 @@ function Test-ForcePush {
     $backup = @('-Repository', $LocalUrl, '-Provider', 'Git', '-Destination', $destination, '-RetryCount', '1')
     Assert-Backup $backup 'primer backup'
     $same = @(Get-Preview $LocalUrl $destination @{ Provider = 'Git' })[0]
+    $oldCopy = Join-Path $dir 'copia vieja'
+    Copy-Item -LiteralPath $destination -Destination $oldCopy -Recurse
     Invoke-ForcePush $dir 'reescrita'
     $changed = @(Get-Preview $LocalUrl $destination @{ Provider = 'Git' })[0]
     Assert-That ($same.Status -eq 'UP_TO_DATE' -and $changed.Status -eq 'CHANGED') "consulta previa, antes del force push: $($same.Detail). Después: $($changed.Detail)"
     Assert-Compare $backup $destination 2 @('DISTINTO: rama main', 'DISTINTO: tag v1', 'SOLO EN TU BACKUP (ya no está publicado): rama año') 'Comparar después del force push, antes de actualizar'
     Assert-Backup $backup 'backup después de reescribir main, mover un tag y borrar la rama año'
     Assert-Compare $backup $destination 0 @() 'Comparar después de actualizar'
+    Assert-Folders $oldCopy $destination 2 @('B conserva 3 versiones anteriores') 'Comparar carpetas, una copia vieja contra la actualizada'
 
     $base = Get-BackupDir $destination
     $notePath = Join-Path $base 'HISTORIA-REESCRITA.txt'
@@ -580,7 +612,7 @@ $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
 
 Write-Line "Prueba de GitHub Release Backup, $($started.ToString('yyyy-MM-dd HH:mm:ss'))"
 Write-Line "Sistema: $([Environment]::OSVersion.VersionString); PowerShell $($PSVersionTable.PSVersion); $(if ($hasGit) { @(Invoke-Git --version)[0] } else { 'Git NO está instalado' })"
-foreach ($name in 'Backup-GitHub.ps1', 'Backup-GitHub-GUI.ps1', 'BackupProviders.ps1', 'New-GitBundle.ps1') {
+foreach ($name in 'Backup-GitHub.ps1', 'Backup-GitHub-GUI.ps1', 'BackupProviders.ps1', 'New-GitBundle.ps1', 'Compare-Folders.ps1') {
     Write-Line ('  {0,-24} {1}' -f $name, (Get-FileHash -LiteralPath (Join-Path $Root $name) -Algorithm SHA256).Hash.Substring(0, 16).ToLowerInvariant())
 }
 Write-Line 'Tarda unos minutos. No hace falta tocar nada.'

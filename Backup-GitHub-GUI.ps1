@@ -1,9 +1,9 @@
 ﻿[CmdletBinding()]
 param()
 
-# Interfaz gráfica para Backup-GitHub.ps1 (Windows PowerShell 5.1 o PowerShell 7+ en Windows).
-# Ejecuta Backup-GitHub.ps1 en un proceso aparte y muestra su salida en vivo,
-# así la ventana no se congela y el script de backup sigue siendo el mismo.
+# Interfaz gráfica para Backup-GitHub.ps1 y Compare-Folders.ps1 (Windows PowerShell 5.1 o PowerShell 7+ en Windows).
+# Ejecuta cada script en un proceso aparte y muestra su salida en vivo, así la
+# ventana no se congela y los scripts siguen siendo los mismos.
 
 $ErrorActionPreference = 'Stop'
 
@@ -21,6 +21,7 @@ if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.Apartme
 }
 
 $BackupScript = Join-Path $PSScriptRoot 'Backup-GitHub.ps1'
+$CompareScript = Join-Path $PSScriptRoot 'Compare-Folders.ps1'
 $SettingsDir = Join-Path $env:APPDATA 'GitHub-Release-Backup'
 $SettingsPath = Join-Path $SettingsDir 'gui-settings.json'
 $script:LogFilePath = $null
@@ -209,11 +210,13 @@ function Read-GuiSettings {
         FastDownload      = $false
         RetryCount        = 5
         RetryDelaySeconds = 3
+        CompareFolderA    = ''
+        CompareFolderB    = ''
     }
     try {
         if (Test-Path -LiteralPath $SettingsPath) {
             $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider', 'RepositoryList', 'Snapshot', 'Preview', 'FastDownload') {
+            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider', 'RepositoryList', 'Snapshot', 'Preview', 'FastDownload', 'CompareFolderA', 'CompareFolderB') {
                 if ($null -ne $saved.$name -and [string]$saved.$name -ne '') { $defaults.$name = $saved.$name }
             }
         }
@@ -248,6 +251,8 @@ if (-not (Test-Path -LiteralPath $BackupScript -PathType Leaf)) {
 $settings = Read-GuiSettings
 $script:CurrentRun = $null
 $script:CurrentMode = $null
+$script:CompareFolders = @([string]$settings.CompareFolderA, [string]$settings.CompareFolderB)
+$script:CompareReport = $null
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'GitHub Release Backup'
@@ -402,6 +407,9 @@ $btnVerify.AutoSize = $true
 $btnCompare = New-Object System.Windows.Forms.Button
 $btnCompare.Text = 'Comparar con el servidor'
 $btnCompare.AutoSize = $true
+$btnFolders = New-Object System.Windows.Forms.Button
+$btnFolders.Text = 'Comparar carpetas...'
+$btnFolders.AutoSize = $true
 $btnCancel = New-Object System.Windows.Forms.Button
 $btnCancel.Text = 'Cancelar'
 $btnCancel.AutoSize = $true
@@ -413,7 +421,12 @@ $btnOpenLog = New-Object System.Windows.Forms.Button
 $btnOpenLog.Text = 'Abrir registro (.log)'
 $btnOpenLog.AutoSize = $true
 $btnOpenLog.Enabled = $false
-$buttons.Controls.AddRange(@($btnBackup, $btnVerify, $btnCompare, $btnCancel, $btnOpen, $btnOpenLog))
+# Aparece cuando hay un informe de una comparación de carpetas para abrir.
+$btnOpenReport = New-Object System.Windows.Forms.Button
+$btnOpenReport.Text = 'Abrir informe'
+$btnOpenReport.AutoSize = $true
+$btnOpenReport.Visible = $false
+$buttons.Controls.AddRange(@($btnBackup, $btnVerify, $btnCompare, $btnFolders, $btnCancel, $btnOpen, $btnOpenLog, $btnOpenReport))
 $layout.Controls.Add($buttons, 0, 5)
 $layout.SetColumnSpan($buttons, 3)
 
@@ -456,7 +469,7 @@ function Set-Status([string]$Text, [System.Drawing.Color]$Color) {
 }
 
 function Set-Running([bool]$Running) {
-    foreach ($control in @($txtRepo, $txtList, $btnList, $btnListClear, $txtDest, $btnBrowse, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $chkFast, $numRetry, $numDelay, $btnBackup, $btnVerify, $btnCompare)) {
+    foreach ($control in @($txtRepo, $txtList, $btnList, $btnListClear, $txtDest, $btnBrowse, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $chkFast, $numRetry, $numDelay, $btnBackup, $btnVerify, $btnCompare, $btnFolders)) {
         $control.Enabled = -not $Running
     }
     $btnCancel.Enabled = $Running
@@ -661,13 +674,11 @@ function Show-PreviewDialog {
     }
 }
 
-function Start-Run([string]$Mode) {
-    $inputValues = Get-ValidatedInput
-    if (-not $inputValues) { return }
-
+function Save-CurrentSettings {
+    param([string]$Destination = $txtDest.Text.Trim())
     Save-GuiSettings ([PSCustomObject]@{
         Repository        = $txtRepo.Text.Trim()
-        Destination       = $inputValues.Destination
+        Destination       = $Destination
         SkipGitMirror     = $chkSkipMirror.Checked
         Provider          = (Get-SelectedProvider)
         RepositoryList    = $txtList.Text.Trim()
@@ -676,7 +687,51 @@ function Start-Run([string]$Mode) {
         FastDownload      = $chkFast.Checked
         RetryCount        = [int]$numRetry.Value
         RetryDelaySeconds = [int]$numDelay.Value
+        CompareFolderA    = $script:CompareFolders[0]
+        CompareFolderB    = $script:CompareFolders[1]
     })
+}
+
+function Start-ScriptProcess {
+    # Lanza un script en otro proceso y muestra su salida en la ventana.
+    param(
+        [Parameter(Mandatory = $true)][string]$Mode,
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [Parameter(Mandatory = $true)][hashtable]$Parameters,
+        [string[]]$Switches = @(),
+        [Parameter(Mandatory = $true)][string]$FileLabel,
+        [Parameter(Mandatory = $true)][string]$Header,
+        [Parameter(Mandatory = $true)][string]$StatusText
+    )
+    $script:CompareResult = $null
+    $btnOpenReport.Visible = $false
+    $txtLog.Clear()
+    $script:LogFilePath = New-GuiLogPath -Mode $Mode -RepoName $FileLabel
+    $btnOpenLog.Enabled = [bool]$script:LogFilePath
+    Add-LogLine $Header
+
+    try {
+        $command = New-BackupCommand -ScriptPath $ScriptPath -Parameters $Parameters -Switches $Switches
+        $script:CurrentRun = Start-BackupProcess -Command $command
+    }
+    catch {
+        Add-LogLine "[ERROR] No se pudo iniciar el proceso: $($_.Exception.Message)"
+        Add-LogFileHint
+        Set-Status 'No se pudo iniciar.' ([System.Drawing.Color]::Firebrick)
+        return
+    }
+
+    $script:CurrentMode = $Mode
+    Set-Running $true
+    Set-Status $StatusText ([System.Drawing.SystemColors]::ControlText)
+    $timer.Start()
+}
+
+function Start-Run([string]$Mode) {
+    $inputValues = Get-ValidatedInput
+    if (-not $inputValues) { return }
+
+    Save-CurrentSettings -Destination $inputValues.Destination
 
     $parameters = @{ Destination = $inputValues.Destination }
     if ($inputValues.List) { $parameters.RepositoryList = $inputValues.List } else { $parameters.Repository = $inputValues.Repo.Url }
@@ -704,32 +759,141 @@ function Start-Run([string]$Mode) {
     $script:LastBackupFolder = $null
     $script:LastRunRoot = $null
     $script:HistoryRewritten = $false
-    $script:CompareResult = $null
     $script:LastRunWasList = [bool]$inputValues.List
     $runLabel = if ($inputValues.PastedCount -gt 0) { '{0} repositorios pegados' -f $inputValues.PastedCount } elseif ($inputValues.List) { 'lista ' + [IO.Path]::GetFileName($inputValues.List) } else { '{0}/{1}' -f $inputValues.Repo.Owner, $inputValues.Repo.Repo }
     $runFileLabel = if ($inputValues.PastedCount -gt 0) { 'lista_pegada' } elseif ($inputValues.List) { 'lista_' + [IO.Path]::GetFileNameWithoutExtension($inputValues.List) } else { '{0}_{1}' -f $inputValues.Repo.Owner, $inputValues.Repo.Repo }
 
-    $txtLog.Clear()
-    $script:LogFilePath = New-GuiLogPath -Mode $Mode -RepoName $runFileLabel
-    $btnOpenLog.Enabled = [bool]$script:LogFilePath
     $title = switch ($Mode) { 'Verify' { 'Verificando' } 'Compare' { 'Comparando con el servidor' } default { 'Backup de' } }
-    Add-LogLine ("=== {0} {1} en {2} ===" -f $title, $runLabel, $inputValues.Destination)
+    $statusText = switch ($Mode) { 'Verify' { 'Verificando backup...' } 'Compare' { 'Comparando con el servidor...' } default { 'Haciendo backup...' } }
+    Start-ScriptProcess -Mode $Mode -ScriptPath $BackupScript -Parameters $parameters -Switches $switches -FileLabel $runFileLabel -Header ("=== {0} {1} en {2} ===" -f $title, $runLabel, $inputValues.Destination) -StatusText $statusText
+}
 
-    try {
-        $command = New-BackupCommand -ScriptPath $BackupScript -Parameters $parameters -Switches $switches
-        $script:CurrentRun = Start-BackupProcess -Command $command
+function Test-FolderPair {
+    # Devuelve el problema para mostrar, o $null si se pueden comparar.
+    param([string]$FolderA, [string]$FolderB)
+    foreach ($entry in @(@('A', $FolderA), @('B', $FolderB))) {
+        if (-not $entry[1]) { return "Elegí la carpeta $($entry[0])." }
+        if (-not (Test-Path -LiteralPath $entry[1] -PathType Container)) { return "No se encontró la carpeta $($entry[0]):`n$($entry[1])" }
     }
-    catch {
-        Add-LogLine "[ERROR] No se pudo iniciar el proceso: $($_.Exception.Message)"
-        Add-LogFileHint
-        Set-Status 'No se pudo iniciar.' ([System.Drawing.Color]::Firebrick)
+    $full = @(@($FolderA, $FolderB) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar })
+    if ($full[0] -eq $full[1]) { return 'Elegiste la misma carpeta dos veces.' }
+    if ($full[0].StartsWith($full[1], [StringComparison]::OrdinalIgnoreCase) -or $full[1].StartsWith($full[0], [StringComparison]::OrdinalIgnoreCase)) {
+        return 'Una carpeta está dentro de la otra. Elegí dos carpetas separadas.'
+    }
+    return $null
+}
+
+function Select-CompareFolder {
+    param([Parameter(Mandatory = $true)]$TextBox, [Parameter(Mandatory = $true)]$Owner, [string]$Description)
+    $picker = New-Object System.Windows.Forms.FolderBrowserDialog
+    $picker.Description = $Description
+    $picker.ShowNewFolderButton = $false
+    foreach ($start in @($TextBox.Text.Trim(), $txtDest.Text.Trim())) {
+        if ($start -and (Test-Path -LiteralPath $start -PathType Container)) { $picker.SelectedPath = $start; break }
+    }
+    if ($picker.ShowDialog($Owner) -eq [System.Windows.Forms.DialogResult]::OK) { $TextBox.Text = $picker.SelectedPath }
+    $picker.Dispose()
+}
+
+function Show-FoldersDialog {
+    # Pide las dos carpetas. Devuelve $null si se cancela.
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Name = 'FoldersDialog'
+    $dialog.Text = 'Comparar carpetas'
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.MaximizeBox = $false
+    $dialog.MinimizeBox = $false
+    $dialog.ShowInTaskbar = $false
+    $dialog.Font = $form.Font
+    $dialog.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+    $dialog.ClientSize = New-Object System.Drawing.Size(640, 190)
+
+    $grid = New-Object System.Windows.Forms.TableLayoutPanel
+    $grid.Dock = 'Fill'
+    $grid.Padding = New-Object System.Windows.Forms.Padding(10)
+    $grid.ColumnCount = 3
+    $grid.RowCount = 4
+    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('AutoSize')))
+    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', 100)))
+    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('AutoSize')))
+    [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
+    [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
+    [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Percent', 100)))
+    [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
+    $dialog.Controls.Add($grid)
+
+    $boxes = @()
+    for ($row = 0; $row -lt 2; $row++) {
+        $grid.Controls.Add((New-Label ('Carpeta {0}:' -f @('A', 'B')[$row])), 0, $row)
+        $box = New-Object System.Windows.Forms.TextBox
+        $box.Dock = 'Fill'
+        $box.Margin = New-Object System.Windows.Forms.Padding(3, 5, 3, 3)
+        $box.Text = $script:CompareFolders[$row]
+        $grid.Controls.Add($box, 1, $row)
+        $boxes += $box
+    }
+    $boxA = $boxes[0]
+    $boxB = $boxes[1]
+    $pickA = New-Object System.Windows.Forms.Button
+    $pickA.Text = 'Elegir...'
+    $pickA.AutoSize = $true
+    $pickA.Add_Click({ Select-CompareFolder -TextBox $boxA -Owner $dialog -Description 'Carpeta A' })
+    $grid.Controls.Add($pickA, 2, 0)
+    $pickB = New-Object System.Windows.Forms.Button
+    $pickB.Text = 'Elegir...'
+    $pickB.AutoSize = $true
+    $pickB.Add_Click({ Select-CompareFolder -TextBox $boxB -Owner $dialog -Description 'Carpeta B' })
+    $grid.Controls.Add($pickB, 2, 1)
+
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Text = 'Compara todos los archivos por SHA256 y arma un informe con lo que cambió, separando releases, código fuente y Git. Solo lee: no cambia nada en ninguna de las dos.'
+    $hint.Dock = 'Fill'
+    $hint.ForeColor = [System.Drawing.SystemColors]::GrayText
+    $hint.Margin = New-Object System.Windows.Forms.Padding(3, 8, 3, 3)
+    $grid.Controls.Add($hint, 0, 2)
+    $grid.SetColumnSpan($hint, 3)
+
+    $actions = New-Object System.Windows.Forms.FlowLayoutPanel
+    $actions.AutoSize = $true
+    $actions.Dock = 'Fill'
+    $actions.FlowDirection = 'RightToLeft'
+    $close = New-Object System.Windows.Forms.Button
+    $close.Text = 'Cerrar'
+    $close.AutoSize = $true
+    $close.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $accept = New-Object System.Windows.Forms.Button
+    $accept.Text = 'Comparar'
+    $accept.AutoSize = $true
+    $accept.Add_Click({
+        $problem = Test-FolderPair -FolderA $boxA.Text.Trim() -FolderB $boxB.Text.Trim()
+        if ($problem) { [System.Windows.Forms.MessageBox]::Show($problem, 'Comparar carpetas', 'OK', 'Warning') | Out-Null; return }
+        $dialog.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    })
+    $actions.Controls.AddRange(@($close, $accept))
+    $grid.Controls.Add($actions, 0, 3)
+    $grid.SetColumnSpan($actions, 3)
+    $dialog.AcceptButton = $accept
+    $dialog.CancelButton = $close
+
+    $answer = $dialog.ShowDialog($form)
+    $chosen = @($boxA.Text.Trim(), $boxB.Text.Trim())
+    $dialog.Dispose()
+    if ($answer -ne [System.Windows.Forms.DialogResult]::OK) { return $null }
+    return [PSCustomObject]@{ A = [IO.Path]::GetFullPath($chosen[0]); B = [IO.Path]::GetFullPath($chosen[1]) }
+}
+
+function Start-FolderCompare {
+    if (-not (Test-Path -LiteralPath $CompareScript -PathType Leaf)) {
+        [System.Windows.Forms.MessageBox]::Show("No se encontró Compare-Folders.ps1 en:`n$PSScriptRoot", 'GitHub Release Backup', 'OK', 'Error') | Out-Null
         return
     }
-
-    $script:CurrentMode = $Mode
-    Set-Running $true
-    Set-Status ($(switch ($Mode) { 'Verify' { 'Verificando backup...' } 'Compare' { 'Comparando con el servidor...' } default { 'Haciendo backup...' } })) ([System.Drawing.SystemColors]::ControlText)
-    $timer.Start()
+    $folders = Show-FoldersDialog
+    if (-not $folders) { return }
+    $script:CompareFolders = @($folders.A, $folders.B)
+    $script:CompareReport = $null
+    Save-CurrentSettings
+    Start-ScriptProcess -Mode 'Folders' -ScriptPath $CompareScript -Parameters @{ FolderA = $folders.A; FolderB = $folders.B } -FileLabel 'carpetas' -Header ("=== Comparando {0} con {1} ===" -f $folders.A, $folders.B) -StatusText 'Comparando carpetas...'
 }
 
 function Stop-CurrentRun {
@@ -764,7 +928,8 @@ function Complete-Run {
     Set-Running $false
 
     if ($script:Cancelled) {
-        Add-LogLine ('=== Cancelado. Las descargas incompletas (.partial) se reintentan en la próxima ejecución. ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ===')
+        $detail = if ($script:CurrentMode -in @('Folders', 'Verify', 'Compare')) { '=== Cancelado. ' } else { '=== Cancelado. Las descargas incompletas (.partial) se reintentan en la próxima ejecución. ' }
+        Add-LogLine ($detail + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ===')
         Add-LogFileHint
         Set-Status 'Cancelado.' ([System.Drawing.Color]::DarkOrange)
         $script:Cancelled = $false
@@ -778,6 +943,19 @@ function Complete-Run {
             else { [System.Drawing.Color]::Firebrick }
         $result = $script:CompareResult.Substring(0, 1).ToUpper() + $script:CompareResult.Substring(1)
         Set-Status $(if ($exitCode -eq 0) { $result } else { "$result Mirá el detalle en el registro." }) $color
+    }
+    elseif ($script:CurrentMode -eq 'Folders') {
+        # Sin la línea RESULTADO la comparación no terminó, diga lo que diga el código.
+        if (-not $script:CompareResult) { Set-Status 'No se pudo comparar. Revisá el registro.' ([System.Drawing.Color]::Firebrick) }
+        else {
+            # En la barra entran las dos primeras frases; el resto está en el registro y en el informe.
+            $short = if ($script:CompareResult -match '^(.+?\.\s.+?\.)(\s|$)') { $Matches[1] } else { $script:CompareResult }
+            $color = if ($exitCode -eq 0) { [System.Drawing.Color]::ForestGreen }
+                elseif ($exitCode -eq 2 -and $short -notmatch '^(CAMBIARON RELEASES|IGUALES ENTRE SÍ, PERO ALTERADOS)') { [System.Drawing.Color]::DarkOrange }
+                else { [System.Drawing.Color]::Firebrick }
+            Set-Status $short $color
+        }
+        $btnOpenReport.Visible = [bool]($script:CompareReport -and (Test-Path -LiteralPath $script:CompareReport))
     }
     else { switch ($exitCode) {
         0 {
@@ -809,7 +987,8 @@ $timer.Add_Tick({
             if (-not $line.IsError -and $line.Text -match '\[INFO\] Destino: (.+)$') { $script:LastBackupFolder = $Matches[1].Trim() }
             if (-not $line.IsError -and $line.Text -match '\[INFO\] Carpeta de esta copia: (.+)$') { $script:LastRunRoot = $Matches[1].Trim() }
             if (-not $line.IsError -and $line.Text -match 'HISTORIA REESCRITA') { $script:HistoryRewritten = $true }
-            if (-not $line.IsError -and $line.Text -match '\] Resultado: (.+)$') { $script:CompareResult = $Matches[1] }
+            if (-not $line.IsError -and $line.Text -match '\] Resultado: (.+)$') { $script:CompareResult = $Matches[1].Trim() }
+            if (-not $line.IsError -and $script:CurrentMode -eq 'Folders' -and $line.Text -match '\] INFORME: (.+)$') { $script:CompareReport = $Matches[1].Trim() }
             if ($line.IsError) { Add-LogLine ('[stderr] ' + $line.Text) } else { Add-LogLine $line.Text }
         }
         if ($result.Finished) { Complete-Run }
@@ -852,10 +1031,18 @@ $btnListClear.Add_Click({ $txtList.Text = '' })
 $btnBackup.Add_Click({ Start-Run 'Backup' })
 $btnVerify.Add_Click({ Start-Run 'Verify' })
 $btnCompare.Add_Click({ Start-Run 'Compare' })
+$btnFolders.Add_Click({ Start-FolderCompare })
+$btnOpenReport.Add_Click({
+    if (-not $script:CompareReport -or -not (Test-Path -LiteralPath $script:CompareReport)) { return }
+    # Se abre en el navegador predeterminado.
+    try { Start-Process -FilePath $script:CompareReport }
+    catch { [System.Windows.Forms.MessageBox]::Show("No se pudo abrir el informe:`n$($script:CompareReport)", 'GitHub Release Backup', 'OK', 'Warning') | Out-Null }
+})
 
 $btnCancel.Add_Click({
     # "No" es el botón por defecto: un Enter o un espacio sin querer no cancela.
-    $answer = [System.Windows.Forms.MessageBox]::Show("¿Cancelar la ejecución en curso?`n`nLas descargas incompletas se retoman la próxima vez.", 'GitHub Release Backup', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+    $question = if ($script:CurrentMode -eq 'Backup') { "¿Cancelar la ejecución en curso?`n`nLas descargas incompletas se retoman la próxima vez." } else { '¿Cancelar la ejecución en curso?' }
+    $answer = [System.Windows.Forms.MessageBox]::Show($question, 'GitHub Release Backup', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
     if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
         $script:Cancelled = $true
         Set-Status 'Cancelando...' ([System.Drawing.Color]::DarkOrange)
