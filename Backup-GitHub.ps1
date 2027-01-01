@@ -18,6 +18,8 @@ param(
     [switch]$Compare,
     # Crea una carpeta nueva DDMMYYYYHHMMSSmmm dentro del destino para esta copia.
     [switch]$Snapshot,
+    # Baja hasta 4 archivos de releases a la vez. Solo con GitHub; los controles de cada archivo son los mismos.
+    [switch]$FastDownload,
     [ValidateRange(1, 10)][int]$RetryCount = 5,
     [ValidateRange(1, 60)][int]$RetryDelaySeconds = 3
 )
@@ -769,6 +771,44 @@ function Assert-CompleteArchive {
     finally { $stream.Dispose() }
 }
 
+function Assert-DownloadedFile {
+    # Los controles que tiene que pasar un .partial para ocupar el lugar definitivo.
+    param([string]$Partial, [string]$Path, [object]$ExpectedSize, [string]$ExpectedDigest, [bool]$IsArchive)
+    if (-not (Test-Path -LiteralPath $Partial -PathType Leaf)) {
+        throw "La descarga no generó el archivo esperado."
+    }
+
+    $downloaded = Get-Item -LiteralPath $Partial
+    if ($downloaded.Length -le 0) {
+        throw "La descarga generó un archivo vacío."
+    }
+    if (($null -ne $ExpectedSize) -and $downloaded.Length -ne [long]$ExpectedSize) {
+        throw "Tamaño incorrecto: esperado $([long]$ExpectedSize), recibido $($downloaded.Length)."
+    }
+
+    if ($ExpectedDigest) {
+        $actual = Get-Sha256 -Path $Partial
+        if ($actual -ne $ExpectedDigest.ToLowerInvariant()) {
+            throw "SHA256 remoto no coincide. Esperado: $ExpectedDigest; recibido: $actual"
+        }
+    }
+    if ($IsArchive) { Assert-CompleteArchive -Path $Partial -Name $Path }
+}
+
+function Complete-Download {
+    # Replace the destination only after the temporary download is complete
+    # and has passed size/digest validation.
+    param([string]$Partial, [string]$Path, [string]$ExpectedDigest)
+    Move-FileAtomic -Source $Partial -Destination $Path
+
+    $hash = Get-Sha256 -Path $Path
+    $status = if ($ExpectedDigest) { 'DOWNLOADED_VERIFIED' } else { 'DOWNLOADED_HASHED' }
+    $message = if ($ExpectedDigest) { "Descarga validada contra SHA256 de $($script:Source.ProviderName)." } else { "Descarga completada; $($script:Source.ProviderName) no publicó digest para este archivo." }
+    Write-Log -Level SUCCESS -Message "Descargado: $Path"
+    Add-Result -File $Path -Status $status -LocalSHA256 $hash -RemoteSHA256 $ExpectedDigest -Message $message
+    Save-Checkpoint -Path $Path -LocalSHA256 $hash -RemoteSHA256 $ExpectedDigest
+}
+
 function Invoke-VerifiedDownload {
     param(
         [Parameter(Mandatory=$true)][string]$Url,
@@ -807,37 +847,10 @@ function Invoke-VerifiedDownload {
 
             Invoke-WebRequest -Uri $Url -Headers $script:Headers -OutFile $partial -UseBasicParsing @script:WebLimits
 
-            if (-not (Test-Path -LiteralPath $partial -PathType Leaf)) {
-                throw "La descarga no generó el archivo esperado."
-            }
-
-            $downloaded = Get-Item -LiteralPath $partial
-            if ($downloaded.Length -le 0) {
-                throw "La descarga generó un archivo vacío."
-            }
-            if (($null -ne $ExpectedSize) -and $downloaded.Length -ne [long]$ExpectedSize) {
-                throw "Tamaño incorrecto: esperado $([long]$ExpectedSize), recibido $($downloaded.Length)."
-            }
-
-            if ($ExpectedDigest) {
-                $actual = Get-Sha256 -Path $partial
-                if ($actual -ne $ExpectedDigest.ToLowerInvariant()) {
-                    throw "SHA256 remoto no coincide. Esperado: $ExpectedDigest; recibido: $actual"
-                }
-            }
-            if ($IsArchive) { Assert-CompleteArchive -Path $partial -Name $Path }
+            Assert-DownloadedFile -Partial $partial -Path $Path -ExpectedSize $ExpectedSize -ExpectedDigest $ExpectedDigest -IsArchive $IsArchive
         } | Out-Null
 
-        # Replace the destination only after the temporary download is complete
-        # and has passed size/digest validation.
-        Move-FileAtomic -Source $partial -Destination $Path
-
-        $hash = Get-Sha256 -Path $Path
-        $status = if ($ExpectedDigest) { 'DOWNLOADED_VERIFIED' } else { 'DOWNLOADED_HASHED' }
-        $message = if ($ExpectedDigest) { "Descarga validada contra SHA256 de $($script:Source.ProviderName)." } else { "Descarga completada; $($script:Source.ProviderName) no publicó digest para este archivo." }
-        Write-Log -Level SUCCESS -Message "Descargado: $Path"
-        Add-Result -File $Path -Status $status -LocalSHA256 $hash -RemoteSHA256 $ExpectedDigest -Message $message
-        Save-Checkpoint -Path $Path -LocalSHA256 $hash -RemoteSHA256 $ExpectedDigest
+        Complete-Download -Partial $partial -Path $Path -ExpectedDigest $ExpectedDigest
     }
     catch {
         if (Test-Path -LiteralPath $partial) {
@@ -850,6 +863,129 @@ function Invoke-VerifiedDownload {
         $script:Failures.Add([PSCustomObject]@{ Operation = $Operation; File = $Path; Error = $_.Exception.Message })
         Write-Log -Level ERROR -Message ("Falló {0}: {1}" -f $Operation, $_.Exception.Message)
     }
+}
+
+function Invoke-FastDownload {
+    # Descarga rápida (-FastDownload): baja varios archivos a la vez, cada uno a su
+    # .partial, y los controla igual que el recorrido normal antes de darles el
+    # nombre definitivo. Lo que falla no se reintenta acá: queda para el recorrido
+    # normal, de a uno y con sus esperas.
+    param([object[]]$Items, [int]$Parallel = 4)
+
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    foreach ($item in $Items) {
+        $file = $item.Arguments
+        # Un archivo que ya está lo revisa el recorrido normal, así no se lee dos veces.
+        # Acá solo se baja lo que falta o tiene otro tamaño.
+        if (Test-Path -LiteralPath $file.Path -PathType Leaf) {
+            if ($null -eq $file.ExpectedSize -or (Get-Item -LiteralPath $file.Path).Length -eq [long]$file.ExpectedSize) { continue }
+        }
+        $queue.Enqueue($item)
+    }
+    $total = $queue.Count
+    if ($total -lt 2) { return }
+
+    # Windows PowerShell 5.1 permite 2 conexiones por servidor si no se le indica otra cosa.
+    try {
+        $limit = $Parallel + 1
+        if ([Net.ServicePointManager]::DefaultConnectionLimit -lt $limit) { [Net.ServicePointManager]::DefaultConnectionLimit = $limit }
+        foreach ($server in @($queue | ForEach-Object { ([Uri]$_.Arguments.Url).GetLeftPart([UriPartial]::Authority) } | Sort-Object -Unique)) {
+            $point = [Net.ServicePointManager]::FindServicePoint([Uri]$server)
+            if ($point.ConnectionLimit -lt $limit) { $point.ConnectionLimit = $limit }
+        }
+    }
+    catch { Write-Log -Message "No se pudo ampliar el límite de conexiones: $($_.Exception.Message)" }
+
+    $worker = {
+        param($Url, $Headers, $OutFile, $Limits)
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
+        try {
+            Invoke-WebRequest -Uri $Url -Headers $Headers -OutFile $OutFile -UseBasicParsing @Limits
+            [PSCustomObject]@{ Exception = $null }
+        }
+        catch { [PSCustomObject]@{ Exception = $_.Exception } }
+    }.ToString()
+
+    Write-Log -Message "Descarga rápida: $total archivos para bajar, hasta $Parallel a la vez."
+    Set-LastItem "descarga rápida (0 de $total)"
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $active = New-Object System.Collections.Generic.List[object]
+    $ready = 0
+    $failuresInARow = 0
+    $stop = $false
+    $pool = $null
+    try {
+        $pool = [RunspaceFactory]::CreateRunspacePool(1, $Parallel)
+        $pool.Open()
+        while ($active.Count -gt 0 -or ($queue.Count -gt 0 -and -not $stop)) {
+            # Unos pocos en espera, así no quedan hilos libres mientras se verifica un archivo grande.
+            while (-not $stop -and $queue.Count -gt 0 -and $active.Count -lt ($Parallel * 2)) {
+                $item = $queue.Dequeue()
+                $partial = "$($item.Arguments.Path).partial"
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $item.Arguments.Path) | Out-Null
+                if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
+                $shell = [PowerShell]::Create()
+                $shell.RunspacePool = $pool
+                [void]$shell.AddScript($worker).AddArgument($item.Arguments.Url).AddArgument($script:Headers.Clone()).AddArgument($partial).AddArgument($script:WebLimits.Clone())
+                $active.Add([PSCustomObject]@{ Item = $item; Partial = $partial; Shell = $shell; Handle = $shell.BeginInvoke() })
+            }
+
+            $position = 0
+            $anyFinished = $false
+            while ($position -lt $active.Count) {
+                $task = $active[$position]
+                if (-not $task.Handle.IsCompleted) { $position++; continue }
+                $active.RemoveAt($position)
+                $anyFinished = $true
+                $file = $task.Item.Arguments
+                $problem = $null
+                try {
+                    $output = @($task.Shell.EndInvoke($task.Handle))
+                    if ($output.Count -eq 0) { $problem = New-Object System.Exception 'la descarga no devolvió resultado.' }
+                    else { $problem = $output[$output.Count - 1].Exception }
+                }
+                catch { $problem = $_.Exception }
+                $task.Shell.Dispose()
+
+                if (-not $problem) {
+                    try {
+                        Assert-DownloadedFile -Partial $task.Partial -Path $file.Path -ExpectedSize $file.ExpectedSize -ExpectedDigest $file.ExpectedDigest -IsArchive ([bool]$file.IsArchive)
+                        Complete-Download -Partial $task.Partial -Path $file.Path -ExpectedDigest $file.ExpectedDigest
+                        $task.Item.Done = $true
+                        $failuresInARow = 0
+                        $ready++
+                        Set-LastItem "descarga rápida ($ready de $total): $($file.Operation)"
+                        continue
+                    }
+                    catch { $problem = $_.Exception }
+                }
+
+                Remove-Item -LiteralPath $task.Partial -Force -ErrorAction SilentlyContinue
+                Write-Log -Level WARN -Message ("{0}: falló en la descarga rápida, queda para bajar de a uno. {1}" -f $file.Operation, $problem.Message)
+                $status = Get-HttpStatusCode -Exception $problem
+                if (-not $status -or $status -ge 500) { $failuresInARow++ }
+                if (-not $stop -and ($status -eq 429 -or (Get-RetryAfterSeconds -Exception $problem) -or $failuresInARow -ge $Parallel)) {
+                    $stop = $true
+                    Write-Log -Level WARN -Message 'El servidor limita las descargas o no responde bien: se corta la descarga rápida y se sigue de a uno.'
+                }
+            }
+            if (-not $anyFinished) { Start-Sleep -Milliseconds 50 }
+        }
+    }
+    catch {
+        # Nunca deja el backup a medias: lo que falte lo baja el recorrido normal.
+        Write-Log -Level WARN -Message "La descarga rápida se interrumpió y se sigue de a uno: $($_.Exception.Message)"
+    }
+    finally {
+        # También pasa por acá si se cancela con Ctrl+C.
+        foreach ($task in $active) {
+            try { $task.Shell.Stop(); $task.Shell.Dispose() } catch {}
+            Remove-Item -LiteralPath $task.Partial -Force -ErrorAction SilentlyContinue
+        }
+        if ($pool) { $pool.Dispose() }
+    }
+    Write-Log -Message ("Descarga rápida: {0} de {1} archivos bajados y verificados en {2:0.0} s." -f $ready, $total, $watch.Elapsed.TotalSeconds)
 }
 
 function Assert-FreeSpace {
@@ -1384,6 +1520,7 @@ if ($RepositoryList) {
         if ($SkipGitMirror) { $childArgs.SkipGitMirror = $true }
         if ($VerifyOnly) { $childArgs.VerifyOnly = $true }
         if ($Compare) { $childArgs.Compare = $true }
+        if ($FastDownload) { $childArgs.FastDownload = $true }
 
         $entryStarted = Get-Date
         $message = ''
@@ -1668,10 +1805,10 @@ catch {
     Exit-Backup 1 'no hay espacio suficiente en el disco'
 }
 $origins = @{}
-$index = 0
+$plan = New-Object System.Collections.Generic.List[object]
 foreach ($release in $AllReleases) {
-    $index++
     $tag = $release.TagName
+    $downloads = New-Object System.Collections.Generic.List[object]
     $place = $folderMap[[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$tag))]
     $folder = Join-Path $ReleaseDir $place.Name
     # Una versión anterior pudo mezclar dos tags en esta carpeta: si lo último que
@@ -1682,9 +1819,6 @@ foreach ($release in $AllReleases) {
     }
     $origin = { param($Id, $Name, $Url) [PSCustomObject]@{ ReleaseTag = $tag; ReleaseId = $release.Raw.id; AssetId = $Id; AssetName = $Name; Url = $Url } }
     $assetsFolder = Join-Path $folder 'assets'
-    New-Item -ItemType Directory -Force -Path $assetsFolder | Out-Null
-
-    Write-Log -Message "Release [$index/$($AllReleases.Count)]: $tag"
 
     foreach ($asset in @($release.Assets)) {
         if (-not $asset.Url -or $asset.Url -notmatch '^https?://') {
@@ -1695,7 +1829,7 @@ foreach ($release in $AllReleases) {
         $origins[$path] = & $origin $asset.Id $asset.PublishedName $asset.Url
         $relative = $path.Substring($BaseDir.Length + 1)
         $previousDigest = if ($trustPrevious -and $PreviousManifest.ContainsKey($relative)) { $PreviousManifest[$relative].SHA256 } else { $null }
-        Invoke-VerifiedDownload -Url $asset.Url -Path $path -Operation "Asset $tag/$($asset.Name)" -ExpectedSize $asset.Size -ExpectedDigest $asset.Digest -PreviousDigest $previousDigest -Optional:([bool]$asset.Optional)
+        $downloads.Add([PSCustomObject]@{ Done = $false; Arguments = @{ Url = $asset.Url; Path = $path; Operation = "Asset $tag/$($asset.Name)"; ExpectedSize = $asset.Size; ExpectedDigest = $asset.Digest; PreviousDigest = $previousDigest; Optional = [bool]$asset.Optional } })
     }
 
     foreach ($archive in @($release.Sources)) {
@@ -1707,11 +1841,35 @@ foreach ($release in $AllReleases) {
         $origins[$sourcePath] = & $origin $null $archive.FileName $archive.Url
         $relativeSource = $sourcePath.Substring($BaseDir.Length + 1)
         $label = 'Source ' + ($archive.FileName -replace '^source-code\.', '').ToUpperInvariant()
-        Invoke-VerifiedDownload -Url $archive.Url -Path $sourcePath -Operation "$label $tag" -IsArchive -PreviousDigest $(if ($trustPrevious -and $PreviousManifest.ContainsKey($relativeSource)) { $PreviousManifest[$relativeSource].SHA256 } else { $null })
+        $previousDigest = if ($trustPrevious -and $PreviousManifest.ContainsKey($relativeSource)) { $PreviousManifest[$relativeSource].SHA256 } else { $null }
+        $downloads.Add([PSCustomObject]@{ Done = $false; Arguments = @{ Url = $archive.Url; Path = $sourcePath; Operation = "$label $tag"; IsArchive = $true; PreviousDigest = $previousDigest } })
     }
-
     $releaseInfo = Join-Path $folder 'release-info.json'
     $origins[$releaseInfo] = & $origin $null 'release-info.json' $null
+    $plan.Add([PSCustomObject]@{ Release = $release; Folder = $folder; InfoPath = $releaseInfo; Downloads = $downloads })
+}
+
+if ($FastDownload) {
+    if ($script:Source.Provider -eq 'GitHub') { Invoke-FastDownload -Items @($plan | ForEach-Object { $_.Downloads }) }
+    else { Write-Log -Message "La descarga rápida se usa solo con GitHub: los archivos de $($script:Source.ProviderName) se bajan de a uno." }
+}
+
+$index = 0
+foreach ($entry in $plan) {
+    $index++
+    $release = $entry.Release
+    $folder = $entry.Folder
+    New-Item -ItemType Directory -Force -Path (Join-Path $folder 'assets') | Out-Null
+
+    Write-Log -Message "Release [$index/$($AllReleases.Count)]: $($release.TagName)"
+
+    foreach ($download in $entry.Downloads) {
+        if ($download.Done) { continue }
+        $arguments = $download.Arguments
+        Invoke-VerifiedDownload @arguments
+    }
+
+    $releaseInfo = $entry.InfoPath
     $releaseTemp = "$releaseInfo.partial"
     $release.Raw | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $releaseTemp -Encoding UTF8
     Move-FileAtomic -Source $releaseTemp -Destination $releaseInfo

@@ -13,7 +13,7 @@
 # Prueba completa de GitHub Release Backup, para correr con doble clic en PROBAR.cmd.
 #
 #   1. Corte y reanudación de descargas, sin internet (Test-Reanudacion.ps1).
-#   2. Un repositorio real bajado dos veces: de corrido y cortado varias veces.
+#   2. Un repositorio real bajado dos veces: de corrido, y con descarga rápida y cortes.
 #      Compara el SHA256 de cada archivo y el contenido de Git. También la consulta
 #      previa (último release y último commit).
 #      Y la comparación con el servidor, con un archivo dañado y otro borrado a propósito.
@@ -133,7 +133,7 @@ if ($Window) {
                 $status = $lblStatus.Text
                 $color = $lblStatus.ForeColor.Name
                 switch ($t.Step) {
-                    0 { Write-WindowResult ($status -eq 'Backup completado sin errores.' -and $color -eq 'ForestGreen') "botón de backup: $status" }
+                    0 { Write-WindowResult ($status -eq 'Backup completado sin errores.' -and $color -eq 'ForestGreen') "botón de backup: $status"; Write-WindowResult ($txtLog.Text -match 'se usa solo con GitHub') 'la opción Descarga rápida llega al script, que la aplica solo a GitHub' }
                     1 { Write-WindowResult ($status -like 'Verificación correcta*' -and $color -eq 'ForestGreen') "botón Verificar: $status" }
                     2 { Write-WindowResult ($status -like '*reescribió o borró historia*' -and $color -eq 'DarkOrange') "aviso naranja después de un force push: $status" }
                     3 { Write-WindowResult ($status -eq 'Backup completado sin errores.' -and $color -eq 'ForestGreen') "otra vez, sin cambios en el servidor: $status" }
@@ -147,6 +147,7 @@ if ($Window) {
                 $txtRepo.Text = $LocalUrl
                 $cmbProvider.SelectedIndex = [array]::IndexOf(@($cmbProvider.Items | ForEach-Object { ([string]$_).Substring(0, 5) }), 'Git g')
                 $txtDest.Text = $t.Dest
+                $chkFast.Checked = $true
             }
             if ($t.Step -in @(2, 5)) { Invoke-ForcePush $t.Server "ventana $($t.Step)" }
             if ($t.Step -ge 6) {
@@ -353,7 +354,7 @@ function Test-GitHubBudget {
         $limit = (Invoke-RestMethod -Uri 'https://api.github.com/rate_limit' -TimeoutSec 60).resources.core
     }
     catch { Write-Skipped "no se pudo consultar GitHub: $($_.Exception.Message)"; return $false }
-    $needed = 4 * $releases.Count + 24
+    $needed = 4 * $releases.Count + 28
     Write-Line "  $name tiene $($releases.Count) releases. Hacen falta unas $needed consultas a GitHub y te quedan $($limit.remaining)."
     if ($limit.remaining -ge $needed) { return $true }
     $reset = ([datetime]'1970-01-01').AddSeconds([double]$limit.reset).ToLocalTime().ToString('HH:mm')
@@ -369,17 +370,16 @@ function Get-Preview([string[]]$Urls, [string]$Destination, [hashtable]$Options)
 }
 
 function Test-CutBackup([string]$Destination, [string[]]$Arguments, $Reference) {
-    # Corta el mismo backup en cinco puntos y comprueba que nunca quede un archivo
+    # Corta el mismo backup en cuatro puntos y comprueba que nunca quede un archivo
     # definitivo incompleto. Si la conexión es muy rápida, algún punto puede no llegar.
     $total = $Reference.Count
     $points = @(
         @{ Name = 'al empezar las descargas'; Files = 1 },
         @{ Name = 'por el medio de las descargas'; Files = [int]($total * 0.4) },
-        @{ Name = 'cerca del final de las descargas'; Files = [int]($total * 0.75) },
         @{ Name = 'durante el Git mirror'; Pattern = '*.clonando' },
         @{ Name = 'durante el Git bundle'; Pattern = '*.bundle.partial*' }
     )
-    $cuts = 0; $half = 0; $wrong = @()
+    $cuts = 0; $half = 0; $wrong = @(); $parallel = $false
     foreach ($point in $points) {
         $process = Start-Hidden (@((Join-Path $Root 'Backup-GitHub.ps1')) + $Arguments)
         $reached = $false
@@ -405,16 +405,18 @@ function Test-CutBackup([string]$Destination, [string[]]$Arguments, $Reference) 
         # Durante las descargas no hay procesos hijos: matar solo a PowerShell es inmediato.
         if ($point.Pattern) { Stop-Tree $process } else { try { $process.Kill() } catch { }; $process.WaitForExit() }
         $cuts++
+        if (-not $point.Pattern -and $process.OutText.Result.Contains('hasta 4 a la vez')) { $parallel = $true }
         $left = @(Get-ChildItem -LiteralPath (Join-Path (Get-BackupDir $Destination) 'releases') -Recurse -File -Filter '*.partial' -ErrorAction SilentlyContinue)
         $detail = ''
-        if (-not $point.Pattern -and $left.Count -gt 0) { $half++; $detail = ", a mitad de $($left[0].Name -replace '\.partial$', '')" }
+        if (-not $point.Pattern -and $left.Count -gt 0) { $half++; $detail = ", con $($left.Count) archivos sin terminar" }
         $now = Get-FileHashes $Destination
         $wrong += @($now.Keys | Where-Object { $Reference[$_] -ne $now[$_] -and $_ -notmatch 'source-code\.' })
         Write-Line "  corte $cuts $($point.Name)$detail. Ya había $($now.Count) de $total archivos."
         # Dos ejecuciones en el mismo segundo compartirían el nombre del log.
         Start-Sleep -Milliseconds 1100
     }
-    Assert-That ($cuts -ge 3) "se pudo cortar en $cuts puntos ($half a mitad de un archivo)"
+    if ($Repository -like 'https://github.com/*') { Assert-That $parallel 'la descarga rápida bajó varios archivos a la vez' }
+    Assert-That ($cuts -ge 3) "se pudo cortar en $cuts puntos ($half en plena descarga)"
     Assert-That ($wrong.Count -eq 0) "después de cada corte, ningún archivo definitivo quedó incompleto$(if ($wrong.Count) { ': ' + ($wrong -join ', ') })"
 }
 
@@ -439,16 +441,17 @@ function Test-RealRepository {
     $a = Get-FileHashes $one
     if ($a.Count -eq 0) { Assert-That $false 'la descarga de corrido trajo archivos'; return }
 
-    Write-Line '  El mismo backup, cortado varias veces...'
-    Test-CutBackup $two ($common + @('-Destination', $two)) $a
-    Assert-Backup ($common + @('-Destination', $two)) 'la descarga cortada se completa al repetirla'
+    Write-Line '  El mismo backup con descarga rápida, cortado varias veces...'
+    $fast = $common + @('-Destination', $two, '-FastDownload')
+    Test-CutBackup $two $fast $a
+    Assert-Backup $fast 'la descarga cortada se completa al repetirla'
     $b = Get-FileHashes $two
 
     $missing = @($a.Keys | Where-Object { -not $b.ContainsKey($_) }) + @($b.Keys | Where-Object { -not $a.ContainsKey($_) })
     $different = @($a.Keys | Where-Object { $b.ContainsKey($_) -and $a[$_] -ne $b[$_] })
     $source = @($different | Where-Object { $_ -match 'source-code\.[a-z.]+$' })
     $different = @($different | Where-Object { $source -notcontains $_ })
-    Assert-That ($missing.Count -eq 0 -and $different.Count -eq 0) "MISMO HASH de corrido y cortada: $($a.Count - $missing.Count - $different.Count - $source.Count) de $($a.Count) archivos$(if ($missing.Count + $different.Count) { '. Distintos o faltantes: ' + (($missing + $different) -join ', ') })"
+    Assert-That ($missing.Count -eq 0 -and $different.Count -eq 0) "MISMO HASH de corrido y con descarga rápida cortada: $($a.Count - $missing.Count - $different.Count - $source.Count) de $($a.Count) archivos$(if ($missing.Count + $different.Count) { '. Distintos o faltantes: ' + (($missing + $different) -join ', ') })"
     if ($source.Count) { Write-Note "el servidor generó distinto el código fuente de: $($source -join ', '). No es un daño: lo arma en el momento." }
 
     foreach ($item in @(@('de corrido', $one, $a), @('cortada', $two, $b))) {

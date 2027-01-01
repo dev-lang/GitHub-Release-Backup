@@ -1,4 +1,4 @@
-# GitHub Release Backup
+﻿# GitHub Release Backup
 
 **Preserve GitHub releases before they disappear.**
 
@@ -42,6 +42,7 @@ Platform-specific code lives in `BackupProviders.ps1`; downloads, verification, 
 - Backs up a list of repositories (TXT or CSV) in one run, continuing when one fails, with a global report.
 - Never loses history on a force push: when a branch or tag is rewritten or deleted on the server, the previous version is kept in the same mirror and bundle, and you are told about it.
 - Shows the latest release and the last commit of each repository before starting, to choose what to download.
+- Optionally downloads several GitHub release files at the same time.
 - Optionally writes each run to a new time-stamped folder, so a later force push cannot overwrite an earlier copy.
 
 ## Requirements
@@ -61,7 +62,7 @@ Double-click `Backup-GitHub-GUI.cmd` (or run `Backup-GitHub-GUI.ps1`) to open a 
 - Enter a repository URL from any supported platform (or `owner/repo` for GitHub), paste several URLs one per line, or pick a list of repositories (`.txt` or `.csv`). Pasted URLs are checked before starting and run as a list; they are saved to `%APPDATA%\GitHub-Release-Backup\listas-pegadas` so the list report can point to them.
 - Choose the platform, or leave it on automatic detection.
 - Choose the destination folder.
-- Set the Git mirror/bundle, new time-stamped copy and retry options.
+- Set the Git mirror/bundle, new time-stamped copy, fast download and retry options.
 - Choose what to download from the latest release and last commit of each repository.
 - Run a backup, verify an existing one or compare it with the server, and follow the live output.
 - Cancel a running backup and open the backup folder.
@@ -180,6 +181,18 @@ git -C $m gc --prune=now
 ```
 
 `-Snapshot` creates a new folder named `DDMMYYYYHHMMSSmmm` (day, month, year, hours, minutes, seconds and milliseconds, for example `26122026144308111`) inside `-Destination` and puts the whole backup there, including a new Git mirror and bundle. Earlier copies are never touched. It is not needed to survive a force push (see above); use it when you want fully independent copies. Each snapshot downloads everything again and uses its own disk space. With `-RepositoryList`, the whole list goes into the same snapshot folder. To verify a snapshot, pass its folder as `-Destination` with `-VerifyOnly`.
+
+### Fast download (GitHub)
+
+```powershell
+.\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -FastDownload
+```
+
+`-FastDownload` (**Descarga rápida** in the graphical interface) downloads up to 4 release files at the same time. It is off by default and only applies to GitHub: on other platforms the files are still downloaded one at a time.
+
+Each file goes to its own `.partial` and passes the same checks as in the normal mode before it takes its final name. A file that fails is left for the normal mode, one at a time and with its retries. If the server limits the requests or stops responding, the rest of the backup continues that way too.
+
+It helps most with many small files: a single large file is not split. It does not use more API requests, but it uses them sooner. The Git mirror and the bundle take the same time.
 
 ### Run from cmd or a shortcut
 
@@ -317,6 +330,7 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 - [x] Rewritten or deleted branches and tags are kept, with a notice.
 - [x] Latest release and last commit of each repository before downloading, to choose which ones.
 - [x] Comparison of an existing backup with the server.
+- [x] Parallel download of GitHub release files.
 - [ ] Optional GitHub Actions integration.
 
 ## License

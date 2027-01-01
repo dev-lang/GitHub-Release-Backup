@@ -206,13 +206,14 @@ function Read-GuiSettings {
         RepositoryList    = ''
         Snapshot          = $false
         Preview           = $true
+        FastDownload      = $false
         RetryCount        = 5
         RetryDelaySeconds = 3
     }
     try {
         if (Test-Path -LiteralPath $SettingsPath) {
             $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider', 'RepositoryList', 'Snapshot', 'Preview') {
+            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider', 'RepositoryList', 'Snapshot', 'Preview', 'FastDownload') {
                 if ($null -ne $saved.$name -and [string]$saved.$name -ne '') { $defaults.$name = $saved.$name }
             }
         }
@@ -355,6 +356,11 @@ $chkPreview.Text = 'Elegir qué bajar antes de empezar'
 $chkPreview.AutoSize = $true
 $chkPreview.Checked = [bool]$settings.Preview
 $chkPreview.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
+$chkFast = New-Object System.Windows.Forms.CheckBox
+$chkFast.Text = 'Descarga rápida (GitHub: 4 archivos a la vez)'
+$chkFast.AutoSize = $true
+$chkFast.Checked = [bool]$settings.FastDownload
+$chkFast.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
 $lblRetry = New-Label 'Reintentos:'
 $numRetry = New-Object System.Windows.Forms.NumericUpDown
 $numRetry.Minimum = 1; $numRetry.Maximum = 10; $numRetry.Width = 55
@@ -379,7 +385,7 @@ foreach ($option in $script:ProviderOptions) { [void]$cmbProvider.Items.Add($opt
 $savedProvider = [array]::IndexOf(@($script:ProviderOptions | ForEach-Object { $_.Value }), [string]$settings.Provider)
 $cmbProvider.SelectedIndex = [Math]::Max(0, $savedProvider)
 $lblRetry.Margin = New-Object System.Windows.Forms.Padding(18, 8, 6, 3)
-$options.Controls.AddRange(@($lblProvider, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $lblRetry, $numRetry, $lblDelay, $numDelay))
+$options.Controls.AddRange(@($lblProvider, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $chkFast, $lblRetry, $numRetry, $lblDelay, $numDelay))
 $layout.Controls.Add($options, 1, 4)
 $layout.SetColumnSpan($options, 2)
 
@@ -450,7 +456,7 @@ function Set-Status([string]$Text, [System.Drawing.Color]$Color) {
 }
 
 function Set-Running([bool]$Running) {
-    foreach ($control in @($txtRepo, $txtList, $btnList, $btnListClear, $txtDest, $btnBrowse, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $numRetry, $numDelay, $btnBackup, $btnVerify, $btnCompare)) {
+    foreach ($control in @($txtRepo, $txtList, $btnList, $btnListClear, $txtDest, $btnBrowse, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $chkFast, $numRetry, $numDelay, $btnBackup, $btnVerify, $btnCompare)) {
         $control.Enabled = -not $Running
     }
     $btnCancel.Enabled = $Running
@@ -667,6 +673,7 @@ function Start-Run([string]$Mode) {
         RepositoryList    = $txtList.Text.Trim()
         Snapshot          = $chkSnapshot.Checked
         Preview           = $chkPreview.Checked
+        FastDownload      = $chkFast.Checked
         RetryCount        = [int]$numRetry.Value
         RetryDelaySeconds = [int]$numDelay.Value
     })
@@ -687,6 +694,7 @@ function Start-Run([string]$Mode) {
         $parameters.RetryDelaySeconds = [int]$numDelay.Value
         if ($chkSkipMirror.Checked) { $switches += 'SkipGitMirror' }
         if ($chkSnapshot.Checked) { $switches += 'Snapshot' }
+        if ($chkFast.Checked) { $switches += 'FastDownload' }
         if ($chkPreview.Checked) {
             $choice = Show-PreviewDialog -Parameters $parameters -Switches $switches
             if (-not $choice) { Set-Status 'No se empezó el backup.' ([System.Drawing.SystemColors]::ControlText); return }
