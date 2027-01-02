@@ -211,6 +211,7 @@ function Read-GuiSettings {
         Snapshot          = $false
         Preview           = $true
         FastDownload      = $false
+        ParallelDownloads = 4
         NewestFirst       = $false
         GitFirst          = $false
         RetryCount        = 5
@@ -221,7 +222,7 @@ function Read-GuiSettings {
     try {
         if (Test-Path -LiteralPath $SettingsPath) {
             $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider', 'RepositoryList', 'Snapshot', 'Preview', 'FastDownload', 'NewestFirst', 'GitFirst', 'CompareFolderA', 'CompareFolderB') {
+            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider', 'RepositoryList', 'Snapshot', 'Preview', 'FastDownload', 'ParallelDownloads', 'NewestFirst', 'GitFirst', 'CompareFolderA', 'CompareFolderB') {
                 if ($null -ne $saved.$name -and [string]$saved.$name -ne '') { $defaults.$name = $saved.$name }
             }
         }
@@ -367,10 +368,21 @@ $chkPreview.AutoSize = $true
 $chkPreview.Checked = [bool]$settings.Preview
 $chkPreview.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
 $chkFast = New-Object System.Windows.Forms.CheckBox
-$chkFast.Text = 'Descarga rápida (GitHub: 4 archivos a la vez)'
+$chkFast.Text = 'Descarga rápida (solo GitHub). Archivos a la vez:'
 $chkFast.AutoSize = $true
 $chkFast.Checked = [bool]$settings.FastDownload
-$chkFast.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
+$chkFast.Margin = New-Object System.Windows.Forms.Padding(3, 6, 3, 3)
+$numParallel = New-Object System.Windows.Forms.NumericUpDown
+$numParallel.Minimum = 2; $numParallel.Maximum = 16; $numParallel.Width = 50
+$numParallel.Value = [Math]::Min(16, [Math]::Max(2, [int]$settings.ParallelDownloads))
+$numParallel.Enabled = $chkFast.Checked
+$chkFast.Add_CheckedChanged({ $numParallel.Enabled = $chkFast.Checked })
+# Los dos juntos: si no entran en la fila, bajan los dos.
+$fastGroup = New-Object System.Windows.Forms.FlowLayoutPanel
+$fastGroup.AutoSize = $true
+$fastGroup.WrapContents = $false
+$fastGroup.Margin = New-Object System.Windows.Forms.Padding(0, 0, 18, 0)
+$fastGroup.Controls.AddRange(@($chkFast, $numParallel))
 $chkNewest = New-Object System.Windows.Forms.CheckBox
 $chkNewest.Text = 'Empezar por lo más reciente (repositorios y releases)'
 $chkNewest.AutoSize = $true
@@ -408,7 +420,7 @@ foreach ($option in $script:ProviderOptions) { [void]$cmbProvider.Items.Add($opt
 $savedProvider = [array]::IndexOf(@($script:ProviderOptions | ForEach-Object { $_.Value }), [string]$settings.Provider)
 $cmbProvider.SelectedIndex = [Math]::Max(0, $savedProvider)
 $lblRetry.Margin = New-Object System.Windows.Forms.Padding(18, 8, 6, 3)
-$options.Controls.AddRange(@($lblProvider, $cmbProvider, $chkPreview, $chkNewest, $chkGitFirst, $chkSkipMirror, $chkSnapshot, $chkFast, $lblRetry, $numRetry, $lblDelay, $numDelay))
+$options.Controls.AddRange(@($lblProvider, $cmbProvider, $chkPreview, $chkNewest, $chkGitFirst, $chkSkipMirror, $chkSnapshot, $fastGroup, $lblRetry, $numRetry, $lblDelay, $numDelay))
 $layout.Controls.Add($options, 1, 4)
 $layout.SetColumnSpan($options, 2)
 
@@ -505,6 +517,7 @@ function Set-Running([bool]$Running) {
         $control.Enabled = -not $Running
     }
     $chkGitFirst.Enabled = -not $Running -and -not $chkSkipMirror.Checked
+    $numParallel.Enabled = -not $Running -and $chkFast.Checked
     $btnCancel.Enabled = $Running
     # Mientras corre, la ventana no se puede cerrar (ver FormClosing) y el título lo indica.
     $script:IsRunning = $Running
@@ -732,6 +745,7 @@ function Save-CurrentSettings {
         Snapshot          = $chkSnapshot.Checked
         Preview           = $chkPreview.Checked
         FastDownload      = $chkFast.Checked
+        ParallelDownloads = [int]$numParallel.Value
         NewestFirst       = $chkNewest.Checked
         GitFirst          = $chkGitFirst.Checked
         RetryCount        = [int]$numRetry.Value
@@ -800,7 +814,7 @@ function Start-Run([string]$Mode) {
         $parameters.RetryDelaySeconds = [int]$numDelay.Value
         if ($chkSkipMirror.Checked) { $switches += 'SkipGitMirror' }
         if ($chkSnapshot.Checked) { $switches += 'Snapshot' }
-        if ($chkFast.Checked) { $switches += 'FastDownload' }
+        if ($chkFast.Checked) { $switches += 'FastDownload'; $parameters.ParallelDownloads = [int]$numParallel.Value }
         if ($chkNewest.Checked) { $switches += 'NewestFirst' }
         if ($chkGitFirst.Checked -and -not $chkSkipMirror.Checked) { $switches += 'GitFirst' }
         if ($chkPreview.Checked) {

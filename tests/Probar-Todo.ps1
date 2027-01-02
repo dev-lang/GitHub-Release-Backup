@@ -168,7 +168,10 @@ if ($Window) {
                 $txtRepo.Text = $LocalUrl
                 $cmbProvider.SelectedIndex = [array]::IndexOf(@($cmbProvider.Items | ForEach-Object { ([string]$_).Substring(0, 5) }), 'Git g')
                 $txtDest.Text = $t.Dest
+                $off = -not $numParallel.Enabled
                 $chkFast.Checked = $true
+                $numParallel.Value = 7
+                Write-WindowResult ($off -and $numParallel.Enabled) 'la cantidad de archivos a la vez se activa con la descarga rápida'
             }
             if ($t.Step -in @(2, 5)) { Invoke-ForcePush $t.Server "ventana $($t.Step)" }
             if ($t.Step -eq 6) { Copy-Item -LiteralPath $t.Dest -Destination $t.Copy -Recurse }
@@ -199,6 +202,7 @@ if ($Window) {
                 Save-CurrentSettings
                 Add-LogLine $txtRepo.Text
                 $saved = [IO.File]::ReadAllText($SettingsPath)
+                Write-WindowResult ((Read-GuiSettings).ParallelDownloads -eq 7) 'la cantidad elegida queda guardada'
                 Write-WindowResult (-not $saved.Contains('INVENTADO') -and $saved.Contains('github.com/prueba/app') -and -not $txtLog.Text.Contains('INVENTADO')) 'un token dentro de la URL no queda en la configuración ni en el registro'
                 Write-WindowResult ($txtLog.Text -match '(?m)^=== Fin \(código de salida \d\) \d{4}-\d\d-\d\d \d\d:\d\d:\d\d ===') 'el registro de la ventana cierra con fecha y hora'
                 Write-WindowResult $true 'FIN'
@@ -480,7 +484,7 @@ function Test-CutBackup([string]$Destination, [string[]]$Arguments, $Reference) 
         # Durante las descargas no hay procesos hijos: matar solo a PowerShell es inmediato.
         if ($point.Pattern) { Stop-Tree $process } else { try { $process.Kill() } catch { }; $process.WaitForExit() }
         $cuts++
-        if (-not $point.Pattern -and $process.OutText.Result.Contains('hasta 4 a la vez')) { $parallel = $true }
+        if (-not $point.Pattern -and $process.OutText.Result.Contains('hasta 6 a la vez')) { $parallel = $true }
         $left = @(Get-ChildItem -LiteralPath (Join-Path (Get-BackupDir $Destination) 'releases') -Recurse -File -Filter '*.partial' -ErrorAction SilentlyContinue)
         $detail = ''
         if (-not $point.Pattern -and $left.Count -gt 0) { $half++; $detail = ", con $($left.Count) archivos sin terminar" }
@@ -490,7 +494,7 @@ function Test-CutBackup([string]$Destination, [string[]]$Arguments, $Reference) 
         # Dos ejecuciones en el mismo segundo compartirían el nombre del log.
         Start-Sleep -Milliseconds 1100
     }
-    if ($Repository -like 'https://github.com/*') { Assert-That $parallel 'la descarga rápida bajó varios archivos a la vez' }
+    if ($Repository -like 'https://github.com/*') { Assert-That $parallel 'la descarga rápida bajó varios archivos a la vez, hasta los 6 que se le pidieron' }
     Assert-That ($cuts -ge 3) "se pudo cortar en $cuts puntos ($half en plena descarga)"
     Assert-That ($wrong.Count -eq 0) "después de cada corte, ningún archivo definitivo quedó incompleto$(if ($wrong.Count) { ': ' + ($wrong -join ', ') })"
 }
@@ -517,7 +521,7 @@ function Test-RealRepository {
     if ($a.Count -eq 0) { Assert-That $false 'la descarga de corrido trajo archivos'; return }
 
     Write-Line '  El mismo backup con descarga rápida, cortado varias veces...'
-    $fast = $common + @('-Destination', $two, '-FastDownload')
+    $fast = $common + @('-Destination', $two, '-FastDownload', '-ParallelDownloads', '6')
     Test-CutBackup $two $fast $a
     Assert-Backup $fast 'la descarga cortada se completa al repetirla'
     $b = Get-FileHashes $two

@@ -189,10 +189,10 @@ git -C $m gc --prune=now
 ### Fast download (GitHub)
 
 ```powershell
-.\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -FastDownload
+.\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -FastDownload -ParallelDownloads 8
 ```
 
-`-FastDownload` (**Descarga rápida** in the graphical interface) downloads up to 4 release files at the same time. It is off by default and only applies to GitHub: on other platforms the files are still downloaded one at a time.
+`-FastDownload` (**Descarga rápida** in the graphical interface) downloads several release files at the same time: 4, or the number set with `-ParallelDownloads`, from 2 to 16. It is off by default and only applies to GitHub: on other platforms the files are still downloaded one at a time. A higher number helps until your connection is full; after that it only splits the same speed among more files.
 
 Each file goes to its own `.partial` and passes the same checks as in the normal mode before it takes its final name. A file that fails is left for the normal mode, one at a time and with its retries. If the server limits the requests or stops responding, the rest of the backup continues that way too.
 

@@ -18,8 +18,10 @@ param(
     [switch]$Compare,
     # Crea una carpeta nueva DDMMYYYYHHMMSSmmm dentro del destino para esta copia.
     [switch]$Snapshot,
-    # Baja hasta 4 archivos de releases a la vez. Solo con GitHub; los controles de cada archivo son los mismos.
+    # Baja varios archivos de releases a la vez. Solo con GitHub; los controles de cada archivo son los mismos.
     [switch]$FastDownload,
+    # Cuántos a la vez, con -FastDownload.
+    [ValidateRange(2, 16)][int]$ParallelDownloads = 4,
     # Empieza por lo más reciente: el repositorio de la lista con el release o el commit más nuevo
     # y, en cada uno, el release más nuevo. Con -RepositorySelection manda el orden de ese archivo.
     [switch]$NewestFirst,
@@ -889,7 +891,7 @@ function Invoke-FastDownload {
     # .partial, y los controla igual que el recorrido normal antes de darles el
     # nombre definitivo. Lo que falla no se reintenta acá: queda para el recorrido
     # normal, de a uno y con sus esperas.
-    param([object[]]$Items, [int]$Parallel = 4)
+    param([object[]]$Items, [int]$Parallel)
 
     $queue = New-Object System.Collections.Generic.Queue[object]
     foreach ($item in $Items) {
@@ -984,7 +986,7 @@ function Invoke-FastDownload {
                 Write-Log -Level WARN -Message ("{0}: falló en la descarga rápida, queda para bajar de a uno. {1}" -f $file.Operation, $problem.Message)
                 $status = Get-HttpStatusCode -Exception $problem
                 if (-not $status -or $status -ge 500) { $failuresInARow++ }
-                if (-not $stop -and ($status -eq 429 -or (Get-RetryAfterSeconds -Exception $problem) -or $failuresInARow -ge $Parallel)) {
+                if (-not $stop -and ($status -eq 429 -or (Get-RetryAfterSeconds -Exception $problem) -or $failuresInARow -ge 4)) {
                     $stop = $true
                     Write-Log -Level WARN -Message 'El servidor limita las descargas o no responde bien: se corta la descarga rápida y se sigue de a uno.'
                 }
@@ -1667,7 +1669,7 @@ if ($RepositoryList) {
         if ($SkipGitMirror) { $childArgs.SkipGitMirror = $true }
         if ($VerifyOnly) { $childArgs.VerifyOnly = $true }
         if ($Compare) { $childArgs.Compare = $true }
-        if ($FastDownload) { $childArgs.FastDownload = $true }
+        if ($FastDownload) { $childArgs.FastDownload = $true; $childArgs.ParallelDownloads = $ParallelDownloads }
         if ($NewestFirst) { $childArgs.NewestFirst = $true }
         if ($GitFirst) { $childArgs.GitFirst = $true }
 
@@ -2007,7 +2009,7 @@ if ($NewestFirst -and $plan.Count -gt 1) {
 }
 
 if ($FastDownload) {
-    if ($script:Source.Provider -eq 'GitHub') { Invoke-FastDownload -Items @($plan | ForEach-Object { $_.Downloads }) }
+    if ($script:Source.Provider -eq 'GitHub') { Invoke-FastDownload -Items @($plan | ForEach-Object { $_.Downloads }) -Parallel $ParallelDownloads }
     else { Write-Log -Message "La descarga rápida se usa solo con GitHub: los archivos de $($script:Source.ProviderName) se bajan de a uno." }
 }
 
