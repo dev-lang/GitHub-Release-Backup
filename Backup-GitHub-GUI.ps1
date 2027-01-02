@@ -211,6 +211,8 @@ function Read-GuiSettings {
         Snapshot          = $false
         Preview           = $true
         FastDownload      = $false
+        NewestFirst       = $false
+        GitFirst          = $false
         RetryCount        = 5
         RetryDelaySeconds = 3
         CompareFolderA    = ''
@@ -219,7 +221,7 @@ function Read-GuiSettings {
     try {
         if (Test-Path -LiteralPath $SettingsPath) {
             $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider', 'RepositoryList', 'Snapshot', 'Preview', 'FastDownload', 'CompareFolderA', 'CompareFolderB') {
+            foreach ($name in 'Repository', 'Destination', 'SkipGitMirror', 'RetryCount', 'RetryDelaySeconds', 'Provider', 'RepositoryList', 'Snapshot', 'Preview', 'FastDownload', 'NewestFirst', 'GitFirst', 'CompareFolderA', 'CompareFolderB') {
                 if ($null -ne $saved.$name -and [string]$saved.$name -ne '') { $defaults.$name = $saved.$name }
             }
         }
@@ -369,6 +371,19 @@ $chkFast.Text = 'Descarga rápida (GitHub: 4 archivos a la vez)'
 $chkFast.AutoSize = $true
 $chkFast.Checked = [bool]$settings.FastDownload
 $chkFast.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
+$chkNewest = New-Object System.Windows.Forms.CheckBox
+$chkNewest.Text = 'Empezar por lo más reciente (repositorios y releases)'
+$chkNewest.AutoSize = $true
+$chkNewest.Checked = [bool]$settings.NewestFirst
+$chkNewest.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
+$chkGitFirst = New-Object System.Windows.Forms.CheckBox
+$chkGitFirst.Text = 'Guardar Git antes que los releases'
+$chkGitFirst.AutoSize = $true
+$chkGitFirst.Checked = [bool]$settings.GitFirst
+$chkGitFirst.Enabled = -not $chkSkipMirror.Checked
+$chkGitFirst.Margin = New-Object System.Windows.Forms.Padding(3, 6, 18, 3)
+# Si Git se omite, no hay nada que adelantar.
+$chkSkipMirror.Add_CheckedChanged({ $chkGitFirst.Enabled = -not $chkSkipMirror.Checked })
 $lblRetry = New-Label 'Reintentos:'
 $numRetry = New-Object System.Windows.Forms.NumericUpDown
 $numRetry.Minimum = 1; $numRetry.Maximum = 10; $numRetry.Width = 55
@@ -393,7 +408,7 @@ foreach ($option in $script:ProviderOptions) { [void]$cmbProvider.Items.Add($opt
 $savedProvider = [array]::IndexOf(@($script:ProviderOptions | ForEach-Object { $_.Value }), [string]$settings.Provider)
 $cmbProvider.SelectedIndex = [Math]::Max(0, $savedProvider)
 $lblRetry.Margin = New-Object System.Windows.Forms.Padding(18, 8, 6, 3)
-$options.Controls.AddRange(@($lblProvider, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $chkFast, $lblRetry, $numRetry, $lblDelay, $numDelay))
+$options.Controls.AddRange(@($lblProvider, $cmbProvider, $chkPreview, $chkNewest, $chkGitFirst, $chkSkipMirror, $chkSnapshot, $chkFast, $lblRetry, $numRetry, $lblDelay, $numDelay))
 $layout.Controls.Add($options, 1, 4)
 $layout.SetColumnSpan($options, 2)
 
@@ -486,9 +501,10 @@ function Update-WaitStatus([string]$Line) {
 }
 
 function Set-Running([bool]$Running) {
-    foreach ($control in @($txtRepo, $txtList, $btnList, $btnListClear, $txtDest, $btnBrowse, $cmbProvider, $chkPreview, $chkSkipMirror, $chkSnapshot, $chkFast, $numRetry, $numDelay, $btnBackup, $btnVerify, $btnCompare, $btnFolders)) {
+    foreach ($control in @($txtRepo, $txtList, $btnList, $btnListClear, $txtDest, $btnBrowse, $cmbProvider, $chkPreview, $chkNewest, $chkSkipMirror, $chkSnapshot, $chkFast, $numRetry, $numDelay, $btnBackup, $btnVerify, $btnCompare, $btnFolders)) {
         $control.Enabled = -not $Running
     }
+    $chkGitFirst.Enabled = -not $Running -and -not $chkSkipMirror.Checked
     $btnCancel.Enabled = $Running
     # Mientras corre, la ventana no se puede cerrar (ver FormClosing) y el título lo indica.
     $script:IsRunning = $Running
@@ -640,13 +656,22 @@ function Show-PreviewDialog {
         $btnAccept.Text = if ($state.Done -and $listRepos.Items.Count -eq 0) { 'Bajar igual' } else { "Bajar los marcados ($checked)" }
         $btnAccept.Enabled = $state.Done -and ($checked -gt 0 -or $listRepos.Items.Count -eq 0)
     }
+    # Fechas como "2026-12-23 21:50": el orden alfabético es el cronológico.
+    $newest = { param($Row) [string](@($Row.ReleaseDate, $Row.LastCommit) | Sort-Object | Select-Object -Last 1) }
     $finish = {
         $state.Done = $true
+        $ordered = $chkNewest.Checked -and $listRepos.Items.Count -gt 1
+        if ($ordered) {
+            # Del más reciente al más antiguo: así se ve en qué orden se va a bajar.
+            $rows = @($listRepos.Items | ForEach-Object { [PSCustomObject]@{ Item = $_; Checked = $_.Checked; Date = (& $newest $_.Tag); Index = [int]$_.Tag.Index } } | Sort-Object @{ Expression = { $_.Date }; Descending = $true }, @{ Expression = { $_.Index }; Descending = $false })
+            $listRepos.Items.Clear()
+            foreach ($entry in $rows) { [void]$listRepos.Items.Add($entry.Item); $entry.Item.Checked = $entry.Checked }
+        }
         $count = $listRepos.Items.Count
         $news = @($listRepos.Items | Where-Object { & $wanted $_.Tag }).Count
         $lblInfo.Text = if ($count -eq 0) { "No se pudo consultar: $($state.Failure)" }
             elseif ($count -lt $state.Total) { "Se consultaron $count de $($state.Total); los demás no aparecen. $($state.Failure)" }
-            else { "Repositorios: $count. Con algo para bajar: $news. Marcá los que quieras bajar ahora." }
+            else { "Repositorios: $count. Con algo para bajar: $news. Marcá los que quieras bajar ahora.$(if ($ordered) { ' Se empieza por el primero.' })" }
         & $refresh
     }
     $listRepos.Add_ItemChecked({ & $refresh })
@@ -707,6 +732,8 @@ function Save-CurrentSettings {
         Snapshot          = $chkSnapshot.Checked
         Preview           = $chkPreview.Checked
         FastDownload      = $chkFast.Checked
+        NewestFirst       = $chkNewest.Checked
+        GitFirst          = $chkGitFirst.Checked
         RetryCount        = [int]$numRetry.Value
         RetryDelaySeconds = [int]$numDelay.Value
         CompareFolderA    = $script:CompareFolders[0]
@@ -774,10 +801,13 @@ function Start-Run([string]$Mode) {
         if ($chkSkipMirror.Checked) { $switches += 'SkipGitMirror' }
         if ($chkSnapshot.Checked) { $switches += 'Snapshot' }
         if ($chkFast.Checked) { $switches += 'FastDownload' }
+        if ($chkNewest.Checked) { $switches += 'NewestFirst' }
+        if ($chkGitFirst.Checked -and -not $chkSkipMirror.Checked) { $switches += 'GitFirst' }
         if ($chkPreview.Checked) {
             $choice = Show-PreviewDialog -Parameters $parameters -Switches $switches
             if (-not $choice) { Set-Status 'No se empezó el backup.' ([System.Drawing.SystemColors]::ControlText); return }
-            if ($inputValues.List -and -not $choice.All) { $parameters.RepositorySelection = New-PastedListFile -Urls $choice.Repositories -Name 'seleccion' }
+            # Los repositorios van en el orden de la ventana: con las fechas ya consultadas, no se consultan de nuevo.
+            if ($inputValues.List -and (-not $choice.All -or ($chkNewest.Checked -and $choice.Repositories.Count -gt 0))) { $parameters.RepositorySelection = New-PastedListFile -Urls $choice.Repositories -Name 'seleccion' }
         }
     }
     $script:LastBackupFolder = $null

@@ -10,7 +10,7 @@ param(
     [switch]$VerifyOnly,
     # Archivo .txt (una URL por línea) o .csv (columnas Repository, Provider, ServerUrl).
     [string]$RepositoryList,
-    # Archivo .txt con las URLs de -RepositoryList que se procesan en esta ejecución.
+    # Archivo .txt con las URLs de -RepositoryList que se procesan en esta ejecución, en ese orden.
     [string]$RepositorySelection,
     # Muestra el último release y el último commit de cada repositorio, y termina. No descarga ni escribe nada.
     [switch]$Preview,
@@ -20,6 +20,11 @@ param(
     [switch]$Snapshot,
     # Baja hasta 4 archivos de releases a la vez. Solo con GitHub; los controles de cada archivo son los mismos.
     [switch]$FastDownload,
+    # Empieza por lo más reciente: el repositorio de la lista con el release o el commit más nuevo
+    # y, en cada uno, el release más nuevo. Con -RepositorySelection manda el orden de ese archivo.
+    [switch]$NewestFirst,
+    # Guarda Git (mirror y bundle) antes de bajar los releases, en lugar de después.
+    [switch]$GitFirst,
     [ValidateRange(1, 10)][int]$RetryCount = 5,
     [ValidateRange(1, 60)][int]$RetryDelaySeconds = 3
 )
@@ -1421,6 +1426,121 @@ function Show-RepositoryPreview {
     finally { if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 
+function Backup-GitHistory {
+    # Git mirror y bundle, con registro de fallos. Va después de los releases o, con -GitFirst, antes.
+    if (-not $SkipGitMirror) {
+        if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+            Write-Log -Level WARN -Message 'Git no está instalado. Se omiten el Git Mirror y el Git bundle.'
+        }
+        else {
+            $mirrorUpdated = $false
+            Set-LastItem 'Git Mirror'
+            Write-Log -Message 'Actualizando Git Mirror.'
+            try {
+                Clear-GitLeftover
+                if (Test-Path -LiteralPath $MirrorDir) {
+                    # Un clone cortado deja una carpeta sin esta línea de configuración:
+                    # "remote update" termina bien sin traer nada y parece un repo vacío.
+                    $refspec = Invoke-GitCapture -Arguments @('--git-dir', $MirrorDir, 'config', '--get', 'remote.origin.fetch')
+                    if ($refspec.ExitCode -ne 0) {
+                        $setAside = '{0}.incompleto_{1}' -f $MirrorDir, (Get-Date -Format 'yyyyMMdd_HHmmss')
+                        Move-Item -LiteralPath $MirrorDir -Destination $setAside
+                        Write-Log -Level WARN -Message "El mirror quedó a medio clonar en una ejecución anterior. Se apartó en $setAside y se clona de nuevo."
+                    }
+                }
+                if (Test-Path -LiteralPath $MirrorDir) {
+                    # Un mirror con el mismo nombre de carpeta puede ser de otro repositorio.
+                    $origin = Invoke-GitCapture -Arguments @('-C', $MirrorDir, 'config', '--get', 'remote.origin.url')
+                    $normalize = { param($u) ([string]$u).Trim().TrimEnd('/') -replace '\.git$', '' }
+                    if ($origin.ExitCode -eq 0 -and ((& $normalize $origin.Output) -ne (& $normalize $script:Source.CloneUrl))) {
+                        throw ("El mirror {0} es de {1}, no de {2}. Usá otra carpeta de destino." -f $MirrorDir, $origin.Output.Trim(), $script:Source.CloneUrl)
+                    }
+                }
+                Update-GitMirror
+                Write-Log -Level SUCCESS -Message 'Git Mirror actualizado.'
+                $mirrorUpdated = $true
+            }
+            catch {
+                $script:Failures.Add([PSCustomObject]@{ Operation = 'Git Mirror'; File = $MirrorDir; Error = $_.Exception.Message })
+                Write-Log -Level ERROR -Message "Git Mirror falló: $($_.Exception.Message)"
+            }
+
+            # ---------------------------------------------------------------------
+            # GIT BUNDLE (solo con un mirror actualizado en esta ejecución)
+            # ---------------------------------------------------------------------
+            if ($mirrorUpdated) {
+                Set-LastItem 'Git Bundle'
+                Write-Log -Message 'Generando Git bundle.'
+                try {
+                    # El bundle nuevo y su prueba de restauración ocupan, cada uno, lo mismo que el mirror.
+                    Assert-FreeSpace -Needed (2 * [long](Get-ChildItem -LiteralPath $MirrorDir -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum) -For 'crear y probar el Git bundle'
+                    if (-not (Test-Path -LiteralPath $BundleScript -PathType Leaf)) {
+                        throw "No se encontró el generador de bundle: $BundleScript"
+                    }
+
+                    & $BundleScript -Repository $script:Source.FullPath -MirrorPath $MirrorDir -BundlePath $BundlePath -ReportPath $BundleReportPath | Out-Null
+
+                    $bundleReport = Get-Content -LiteralPath $BundleReportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    switch ($bundleReport.Status) {
+                        'CREATED_VERIFIED' {
+                            Write-Log -Level SUCCESS -Message ("Git bundle creado, verificado y restaurado en prueba: {0} ({1} referencias)." -f $BundlePath, $bundleReport.ReferenceCount)
+                            Add-Result -File $BundlePath -Status 'BUNDLE_VERIFIED' -LocalSHA256 $bundleReport.SHA256 -RemoteSHA256 '' -Message 'Git bundle verificado con git bundle verify y restauración de prueba.'
+                            # Ya reemplazó al anterior: si se corta antes del manifiesto, que no parezca dañado.
+                            Save-Checkpoint -Path $BundlePath -LocalSHA256 $bundleReport.SHA256
+                            # La limpieza de git, recién con todo conservado y guardado en el bundle.
+                            Invoke-GitCapture -Arguments @('-C', $MirrorDir, '-c', 'gc.autoDetach=false', 'gc', '--auto', '--quiet') | Out-Null
+                        }
+                        'SKIPPED_EMPTY' {
+                            Write-Log -Level WARN -Message 'El repositorio no tiene historial Git; no se generó bundle.'
+                        }
+                        default {
+                            throw "Estado inesperado del bundle: $($bundleReport.Status)"
+                        }
+                    }
+                }
+                catch {
+                    $script:Failures.Add([PSCustomObject]@{ Operation = 'Git Bundle'; File = $BundlePath; Error = $_.Exception.Message })
+                    Write-Log -Level ERROR -Message "Git bundle falló (se conserva el bundle anterior, si existía): $($_.Exception.Message)"
+                }
+            }
+            else {
+                Write-Log -Level WARN -Message 'No se regenera el Git bundle porque el mirror no se actualizó.'
+            }
+        }
+    }
+    else {
+        Write-Log -Message 'Git Mirror omitido (-SkipGitMirror); tampoco se regenera el Git bundle.'
+    }
+}
+
+function Sort-NewestFirst {
+    # La lista, empezando por el repositorio con actividad más nueva: la fecha del último
+    # release o la del último commit, la que sea posterior. Los que no se pudieron consultar
+    # quedan al final, en el orden de la lista.
+    param([Parameter(Mandatory=$true)][object[]]$Entries)
+    Write-Log -Message 'Consultando la fecha de cada repositorio, para empezar por el más reciente.'
+    # Las mismas esperas cortas de -Preview, y después las del backup.
+    $timeout = $script:NetworkTimeout; $limits = $script:WebLimits.Clone(); $interactive = $env:GCM_INTERACTIVE
+    $items = @()
+    try {
+        $script:NetworkTimeout = 30
+        foreach ($limit in @($script:WebLimits.Keys)) { $script:WebLimits[$limit] = 30 }
+        $env:GCM_INTERACTIVE = 'never'
+        $items = @(Show-RepositoryPreview -Entries $Entries | ForEach-Object {
+            # Fechas como "2026-12-23 21:50": el orden alfabético es el cronológico.
+            $date = [string](@($_.ReleaseDate, $_.LastCommit) | Sort-Object | Select-Object -Last 1)
+            Write-Log -Level $(if ($date) { 'INFO' } else { 'WARN' }) -Message ("Fecha [{0}/{1}]: {2}  {3}" -f $_.Index, $_.Total, $(if ($date) { $date } else { 'sin fecha, queda al final' }), $(if ($date) { $_.Repository } else { "$($_.Repository) ($($_.Detail))" }))
+            [PSCustomObject]@{ Entry = $Entries[$_.Index - 1]; Date = $date; Index = $_.Index }
+        })
+    }
+    catch {
+        Write-Log -Level WARN -Message "No se pudieron consultar las fechas, se sigue el orden de la lista: $($_.Exception.Message)"
+        return $Entries
+    }
+    finally { $script:NetworkTimeout = $timeout; $script:WebLimits = $limits; $env:GCM_INTERACTIVE = $interactive }
+    return ($items | Sort-Object @{ Expression = { $_.Date }; Descending = $true }, @{ Expression = { $_.Index }; Descending = $false } | ForEach-Object { $_.Entry })
+}
+
 # Todo lo que sigue va dentro de este try, para cerrar siempre el log (ver el final).
 try {
 # -----------------------------------------------------------------------------
@@ -1483,7 +1603,7 @@ if ($RepositoryList) {
     $entries = $allEntries
     if ($RepositorySelection) {
         $selected = @(Read-RepositoryList -Path $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RepositorySelection) | ForEach-Object { Get-RepositoryKey $_.Repository })
-        $entries = @($allEntries | Where-Object { (Get-RepositoryKey $_.Repository) -in $selected })
+        $entries = @(foreach ($key in $selected) { $allEntries | Where-Object { (Get-RepositoryKey $_.Repository) -eq $key } })
         if ($entries.Count -eq 0) { throw "Ningún repositorio elegido está en la lista: $RepositorySelection" }
     }
 
@@ -1525,6 +1645,8 @@ if ($RepositoryList) {
         if ($lastReport.PSObject.Properties['ExitCode'] -and $null -eq $lastReport.ExitCode) { Write-Log -Level WARN -Message "La vez anterior la lista se cortó: se habían procesado $(@($lastReport.Repositories).Count) de $(@($before).Count - @($lastReport.NotSelected | Where-Object { $_ }).Count)." }
     }
 
+    if ($NewestFirst -and -not $ReadOnlyMode -and -not $RepositorySelection -and $entries.Count -gt 1) { $entries = @(Sort-NewestFirst -Entries $entries) }
+
     $listReportPath = Join-Path $listReportDir ("list_{0}{1}.json" -f $stamp, $(if ($ReadOnlyMode) { "_$ReadOnlyName" } else { '' }))
     $listResults = @()
     $i = 0
@@ -1546,6 +1668,8 @@ if ($RepositoryList) {
         if ($VerifyOnly) { $childArgs.VerifyOnly = $true }
         if ($Compare) { $childArgs.Compare = $true }
         if ($FastDownload) { $childArgs.FastDownload = $true }
+        if ($NewestFirst) { $childArgs.NewestFirst = $true }
+        if ($GitFirst) { $childArgs.GitFirst = $true }
 
         $entryStarted = Get-Date
         $message = ''
@@ -1811,6 +1935,9 @@ $indexTemp = "$indexPath.partial"
 ConvertTo-Json -InputObject @($AllReleases | ForEach-Object { $_.Raw }) -Depth 40 | Set-Content -LiteralPath $indexTemp -Encoding UTF8
 Move-FileAtomic -Source $indexTemp -Destination $indexPath
 
+# Recién acá: si el repositorio no existe, la consulta de arriba ya cortó.
+if ($GitFirst) { Backup-GitHistory }
+
 # -----------------------------------------------------------------------------
 # 4. DESCARGAR ASSETS Y ARCHIVOS FUENTE
 # -----------------------------------------------------------------------------
@@ -1874,6 +2001,11 @@ foreach ($release in $AllReleases) {
     $plan.Add([PSCustomObject]@{ Release = $release; Folder = $folder; InfoPath = $releaseInfo; Downloads = $downloads })
 }
 
+if ($NewestFirst -and $plan.Count -gt 1) {
+    $plan.Reverse()
+    Write-Log -Message "Se empieza por el release más nuevo: $($plan[0].Release.TagName)"
+}
+
 if ($FastDownload) {
     if ($script:Source.Provider -eq 'GitHub') { Invoke-FastDownload -Items @($plan | ForEach-Object { $_.Downloads }) }
     else { Write-Log -Message "La descarga rápida se usa solo con GitHub: los archivos de $($script:Source.ProviderName) se bajan de a uno." }
@@ -1906,91 +2038,9 @@ foreach ($entry in $plan) {
 }
 
 # -----------------------------------------------------------------------------
-# 5. GIT MIRROR (con registro de fallos)
+# 5. GIT MIRROR Y BUNDLE
 # -----------------------------------------------------------------------------
-if (-not $SkipGitMirror) {
-    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-        Write-Log -Level WARN -Message 'Git no está instalado. Se omiten el Git Mirror y el Git bundle.'
-    }
-    else {
-        $mirrorUpdated = $false
-        Set-LastItem 'Git Mirror'
-        Write-Log -Message 'Actualizando Git Mirror.'
-        try {
-            Clear-GitLeftover
-            if (Test-Path -LiteralPath $MirrorDir) {
-                # Un clone cortado deja una carpeta sin esta línea de configuración:
-                # "remote update" termina bien sin traer nada y parece un repo vacío.
-                $refspec = Invoke-GitCapture -Arguments @('--git-dir', $MirrorDir, 'config', '--get', 'remote.origin.fetch')
-                if ($refspec.ExitCode -ne 0) {
-                    $setAside = '{0}.incompleto_{1}' -f $MirrorDir, (Get-Date -Format 'yyyyMMdd_HHmmss')
-                    Move-Item -LiteralPath $MirrorDir -Destination $setAside
-                    Write-Log -Level WARN -Message "El mirror quedó a medio clonar en una ejecución anterior. Se apartó en $setAside y se clona de nuevo."
-                }
-            }
-            if (Test-Path -LiteralPath $MirrorDir) {
-                # Un mirror con el mismo nombre de carpeta puede ser de otro repositorio.
-                $origin = Invoke-GitCapture -Arguments @('-C', $MirrorDir, 'config', '--get', 'remote.origin.url')
-                $normalize = { param($u) ([string]$u).Trim().TrimEnd('/') -replace '\.git$', '' }
-                if ($origin.ExitCode -eq 0 -and ((& $normalize $origin.Output) -ne (& $normalize $script:Source.CloneUrl))) {
-                    throw ("El mirror {0} es de {1}, no de {2}. Usá otra carpeta de destino." -f $MirrorDir, $origin.Output.Trim(), $script:Source.CloneUrl)
-                }
-            }
-            Update-GitMirror
-            Write-Log -Level SUCCESS -Message 'Git Mirror actualizado.'
-            $mirrorUpdated = $true
-        }
-        catch {
-            $script:Failures.Add([PSCustomObject]@{ Operation = 'Git Mirror'; File = $MirrorDir; Error = $_.Exception.Message })
-            Write-Log -Level ERROR -Message "Git Mirror falló: $($_.Exception.Message)"
-        }
-
-        # ---------------------------------------------------------------------
-        # 5b. GIT BUNDLE (solo con un mirror actualizado en esta ejecución)
-        # ---------------------------------------------------------------------
-        if ($mirrorUpdated) {
-            Set-LastItem 'Git Bundle'
-            Write-Log -Message 'Generando Git bundle.'
-            try {
-                # El bundle nuevo y su prueba de restauración ocupan, cada uno, lo mismo que el mirror.
-                Assert-FreeSpace -Needed (2 * [long](Get-ChildItem -LiteralPath $MirrorDir -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum) -For 'crear y probar el Git bundle'
-                if (-not (Test-Path -LiteralPath $BundleScript -PathType Leaf)) {
-                    throw "No se encontró el generador de bundle: $BundleScript"
-                }
-
-                & $BundleScript -Repository $script:Source.FullPath -MirrorPath $MirrorDir -BundlePath $BundlePath -ReportPath $BundleReportPath | Out-Null
-
-                $bundleReport = Get-Content -LiteralPath $BundleReportPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                switch ($bundleReport.Status) {
-                    'CREATED_VERIFIED' {
-                        Write-Log -Level SUCCESS -Message ("Git bundle creado, verificado y restaurado en prueba: {0} ({1} referencias)." -f $BundlePath, $bundleReport.ReferenceCount)
-                        Add-Result -File $BundlePath -Status 'BUNDLE_VERIFIED' -LocalSHA256 $bundleReport.SHA256 -RemoteSHA256 '' -Message 'Git bundle verificado con git bundle verify y restauración de prueba.'
-                        # Ya reemplazó al anterior: si se corta antes del manifiesto, que no parezca dañado.
-                        Save-Checkpoint -Path $BundlePath -LocalSHA256 $bundleReport.SHA256
-                        # La limpieza de git, recién con todo conservado y guardado en el bundle.
-                        Invoke-GitCapture -Arguments @('-C', $MirrorDir, '-c', 'gc.autoDetach=false', 'gc', '--auto', '--quiet') | Out-Null
-                    }
-                    'SKIPPED_EMPTY' {
-                        Write-Log -Level WARN -Message 'El repositorio no tiene historial Git; no se generó bundle.'
-                    }
-                    default {
-                        throw "Estado inesperado del bundle: $($bundleReport.Status)"
-                    }
-                }
-            }
-            catch {
-                $script:Failures.Add([PSCustomObject]@{ Operation = 'Git Bundle'; File = $BundlePath; Error = $_.Exception.Message })
-                Write-Log -Level ERROR -Message "Git bundle falló (se conserva el bundle anterior, si existía): $($_.Exception.Message)"
-            }
-        }
-        else {
-            Write-Log -Level WARN -Message 'No se regenera el Git bundle porque el mirror no se actualizó.'
-        }
-    }
-}
-else {
-    Write-Log -Message 'Git Mirror omitido (-SkipGitMirror); tampoco se regenera el Git bundle.'
-}
+if (-not $GitFirst) { Backup-GitHistory }
 
 # -----------------------------------------------------------------------------
 # 6. MANIFIESTO SHA256 (solo archivos finales; excluye logs y manifiesto)

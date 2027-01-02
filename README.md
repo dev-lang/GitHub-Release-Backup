@@ -65,7 +65,7 @@ Double-click `Backup-GitHub-GUI.cmd` (or run `Backup-GitHub-GUI.ps1`) to open a 
 - Enter a repository URL from any supported platform (or `owner/repo` for GitHub), paste several URLs one per line, or pick a list of repositories (`.txt` or `.csv`). Pasted URLs are checked before starting and run as a list; they are saved to `%APPDATA%\GitHub-Release-Backup\listas-pegadas` so the list report can point to them.
 - Choose the platform, or leave it on automatic detection.
 - Choose the destination folder.
-- Set the Git mirror/bundle, new time-stamped copy, fast download and retry options.
+- Set the Git mirror/bundle, new time-stamped copy, fast download, download order and retry options.
 - Choose what to download from the latest release and last commit of each repository.
 - Run a backup, verify an existing one or compare it with the server, and follow the live output.
 - Compare two folders by content (**Comparar carpetas...**) and open the report.
@@ -129,7 +129,7 @@ https://example.com/gitlab/group/project,GitLab,https://example.com/gitlab
 
 Each repository is backed up in turn with the same options (`-Destination`, `-SkipGitMirror`, `-Snapshot`, retries); if one fails, the rest continue. Repeated URLs are skipped. A summary and `list-reports\list_YYYYMMDD_HHMMSS.json` are written in the destination, and the exit code is `1` if any repository failed, `2` if any verification failed, otherwise `0`. `-VerifyOnly` works with lists too; its summary and report go to the `logs` folder next to the scripts, not to the destination. Repositories with the same name must go to different destinations (see Backup layout).
 
-`owner/repo` is accepted as a shortcut for GitHub. To process only some repositories of a list, put their URLs in a text file and pass it as `-RepositorySelection`.
+`owner/repo` is accepted as a shortcut for GitHub. To process only some repositories of a list, put their URLs in a text file and pass it as `-RepositorySelection`; they are processed in the order of that file.
 
 ### Check what is new before downloading
 
@@ -197,6 +197,23 @@ git -C $m gc --prune=now
 Each file goes to its own `.partial` and passes the same checks as in the normal mode before it takes its final name. A file that fails is left for the normal mode, one at a time and with its retries. If the server limits the requests or stops responding, the rest of the backup continues that way too.
 
 It helps most with many small files: a single large file is not split. It does not use more API requests, but it uses them sooner. The Git mirror and the bundle take the same time.
+
+### Download order
+
+```powershell
+.\Backup-GitHub.ps1 -RepositoryList "D:\Lists\repos.txt" -NewestFirst -GitFirst
+```
+
+By default a list runs in its own order, and each repository downloads its releases from the oldest to the newest and then its Git history. Two independent options save first what matters most, in case the backup is interrupted or a repository disappears while it runs.
+
+`-NewestFirst` (**Empezar por lo más reciente** in the graphical interface) starts with what was published last:
+
+- The list starts with the repository that has the newest release or commit, whichever is later. Repositories that cannot be checked go last.
+- Each repository starts with its newest release.
+
+`-GitFirst` (**Guardar Git antes que los releases**) saves the Git mirror and the bundle before the releases. Commits made after the last release exist only in Git.
+
+Only the order changes: folders, files and manifest are the same, and both options can be turned on or off between runs of the same backup. For `-NewestFirst`, dates are checked before starting and cost one API request per repository. In the graphical interface, **Elegir qué bajar antes de empezar** already has them, so they are not requested again, and its window shows the resulting order.
 
 ### Run from cmd or a shortcut
 
@@ -371,6 +388,7 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 - [x] Latest release and last commit of each repository before downloading, to choose which ones.
 - [x] Comparison of an existing backup with the server.
 - [x] Parallel download of GitHub release files.
+- [x] Newest repositories and releases first, and Git before releases (optional).
 - [x] Comparison of two folders by content and SHA256.
 - [ ] Optional GitHub Actions integration.
 

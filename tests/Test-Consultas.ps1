@@ -16,6 +16,8 @@
 #   - Límite de consultas agotado: cuánto espera y qué avisa.
 #   - Un token dentro de una URL (https://TOKEN@servidor/...): que no quede escrito en
 #     ningún lado. El de la prueba es inventado.
+#   - Empezar por lo más reciente (-NewestFirst): en qué orden se baja, y que el backup
+#     quede igual que en el orden normal. Lo mismo con Git antes que los releases (-GitFirst).
 #
 # Usa las funciones reales de los scripts. Solo escribe en una carpeta temporal propia.
 #
@@ -63,6 +65,14 @@ if ($Serve) {
                 }
                 if ($case -eq 'prohibido') { $status = '403 Forbidden'; $body = '{"message":"Forbidden"}' }
             }
+            # Una lista con fechas desordenadas. El número final es el del release más nuevo.
+            if ($target -match '^/api/v1/repos/orden/(\w+)/releases\?limit=(10|50&page=1)$') {
+                $name = $Matches[1]
+                $dates = switch ($name) { 'viejo' { '2023-01-01', '2024-01-01' } 'nuevo' { '2022-01-01', '2026-12-01' } 'medio' { '2025-06-01', '2026-02-01' } default { @() } }
+                $n = 0
+                $body = ConvertTo-Json -Compress -Depth 5 -InputObject @($dates | ForEach-Object { $n++; [PSCustomObject]@{ id = $n; tag_name = "v$n"; name = "v$n"; draft = $false; prerelease = $false; created_at = "${_}T10:00:00Z"; published_at = "${_}T10:00:00Z"; zipball_url = $null; tarball_url = $null; assets = @([PSCustomObject]@{ id = $n; name = 'datos.bin'; size = 5; browser_download_url = "http://127.0.0.1:$Port/archivo/$name/v$n" }) } })
+            }
+            if ($target -like '/archivo/*') { $body = $target.Substring($target.Length - 5) }
             $bytes = [Text.Encoding]::UTF8.GetBytes($body)
             $head = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`nContent-Type: application/json; charset=utf-8`r`n${extra}Content-Length: $($bytes.Length)`r`nConnection: close`r`n`r`n")
             $stream.Write($head, 0, $head.Length); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush()
@@ -183,6 +193,61 @@ try {
     Assert-That (($codes -join ',') -eq '1,1,1,0,1,1') "una URL con un token adentro se rechaza (códigos $($codes -join ', '))"
     Assert-That ($written.Count -eq 0 -and -not $output.Contains($Token)) "el token no queda en los registros, los reportes ni la pantalla$(if ($written.Count) { ': ' + (@($written | ForEach-Object { $_.Name }) -join ', ') })"
     Assert-That ($output.Contains('(oculto)@')) 'en su lugar dice (oculto)'
+
+    # El orden de una lista, mirando en qué orden le llegan los pedidos al servidor.
+    $mixed = Join-Path $inputs 'orden.txt'; $choice = Join-Path $inputs 'eleccion.txt'
+    [IO.File]::WriteAllLines($mixed, [string[]]@('vacio', 'viejo', 'medio', 'nuevo' | ForEach-Object { "http://$address/orden/$_" }))
+    [IO.File]::WriteAllLines($choice, [string[]]@('medio', 'nuevo' | ForEach-Object { "http://$address/orden/$_" }))
+    $common = @($main, '-RepositoryList', $mixed, '-Provider', 'Gitea', '-RetryCount', '1', '-SkipGitMirror')
+    $orders = @(
+        @('en el orden de la lista', 'viejo/v1 viejo/v2 medio/v1 medio/v2 nuevo/v1 nuevo/v2', 0, @()),
+        @('empezando por lo más reciente', 'nuevo/v2 nuevo/v1 medio/v2 medio/v1 viejo/v2 viejo/v1', 4, @('-NewestFirst')),
+        @('con los elegidos, en el orden elegido y sin consultar de nuevo', 'medio/v2 medio/v1 nuevo/v2 nuevo/v1', 0, @('-NewestFirst', '-RepositorySelection', $choice))
+    )
+    $trees = @()
+    foreach ($order in $orders) {
+        $skip = @([IO.File]::ReadAllLines((Join-Path $Work 'pedidos.txt'))).Count
+        $target = Join-Path $Work "orden$($trees.Count)"
+        $process = Start-Hidden ($common + @('-Destination', $target) + $order[3])
+        if (-not $process.WaitForExit(120000)) { $process.Kill(); throw 'El backup tardó más de dos minutos.' }
+        $process.WaitForExit()
+        $asked = @([IO.File]::ReadAllLines((Join-Path $Work 'pedidos.txt')) | Select-Object -Skip $skip)
+        $files = @($asked | Where-Object { $_ -like '/archivo/*' } | ForEach-Object { $_.Substring(9) }) -join ' '
+        $dates = @($asked | Where-Object { $_ -like '*limit=10' }).Count
+        Assert-That ($process.ExitCode -eq 0 -and $files -eq $order[1] -and $dates -eq $order[2]) "$($order[0]) (código $($process.ExitCode)): $files"
+        $trees += ,@(Get-ChildItem -LiteralPath $target -Recurse -File | Where-Object { $_.Name -in @('datos.bin', 'release-info.json', 'releases-index.json') } | ForEach-Object { $_.FullName.Substring($target.Length) + ' ' + (Get-FileHash -LiteralPath $_.FullName).Hash } | Sort-Object)
+    }
+    Assert-That ($trees[0].Count -eq 16 -and ($trees[0] -join '|') -ceq ($trees[1] -join '|')) "el orden no cambia el resultado: $($trees[0].Count) archivos iguales"
+
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        # Un repositorio Git en la carpeta de la prueba hace de servidor; la configuración es temporal.
+        $repo = Join-Path $inputs 'medio'; $savedConfig = $env:GIT_CONFIG_GLOBAL
+        try {
+            [IO.File]::WriteAllText("$repo.config", "[user]`n`tname = Prueba`n`temail = prueba@prueba.local`n[safe]`n`tdirectory = *`n[url `"$($repo.Replace('\', '/'))`"]`n`tinsteadOf = http://$address/orden/medio.git`n", (New-Object Text.UTF8Encoding($false)))
+            $env:GIT_CONFIG_GLOBAL = "$repo.config"
+            $ErrorActionPreference = 'Continue'
+            & git init -q $repo 2>&1 | Out-Null
+            & git -C $repo commit -q --allow-empty -m uno 2>&1 | Out-Null
+            $ErrorActionPreference = 'Stop'
+            $seen = @(); $trees = @(); $codes = @()
+            foreach ($extra in @(@(), @('-GitFirst'))) {
+                $target = Join-Path $Work "git$($seen.Count)"
+                $common = @($main, '-Repository', "http://$address/orden/medio", '-Provider', 'Gitea', '-RetryCount', '1', '-Destination', $target)
+                foreach ($mode in @(@($extra), @('-VerifyOnly'))) {
+                    $process = Start-Hidden ($common + $mode)
+                    if (-not $process.WaitForExit(120000)) { $process.Kill(); throw 'El backup tardó más de dos minutos.' }
+                    $process.WaitForExit()
+                    $codes += $process.ExitCode
+                    if ($mode -notcontains '-VerifyOnly') { $seen += $(if ($process.OutText.Result.IndexOf('Git bundle creado') -lt 0) { 'sin Git' } elseif ($process.OutText.Result.IndexOf('Git bundle creado') -lt $process.OutText.Result.IndexOf('Release [1/2]')) { 'Git, releases' } else { 'releases, Git' }) }
+                }
+                # El bundle puede empaquetarse distinto cada vez: se compara lo demás.
+                $trees += (@(Import-Csv -LiteralPath (Join-Path $target 'medio\SHA256-MANIFEST.csv') | ForEach-Object { $_.File + ' ' + $(if ($_.File -notlike '*.bundle') { $_.SHA256 }) } | Sort-Object) -join '|')
+            }
+            Assert-That (($seen -join ' / ') -eq 'releases, Git / Git, releases' -and ($codes -join ',') -eq '0,0,0,0') "Git después o antes de los releases, según la opción (códigos $($codes -join ', ')): $($seen -join ' / ')"
+            Assert-That ($trees[0] -eq $trees[1] -and $trees[0] -like '*medio.bundle*') 'con Git primero, el manifiesto tiene lo mismo'
+        }
+        finally { $env:GIT_CONFIG_GLOBAL = $savedConfig; $ErrorActionPreference = 'Stop' }
+    }
 }
 catch { Assert-That $false "se cortó: $($_.Exception.Message) ($($_.InvocationInfo.ScriptLineNumber))" }
 finally {

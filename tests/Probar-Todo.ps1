@@ -13,7 +13,8 @@
 # Prueba completa de GitHub Release Backup, para correr con doble clic en PROBAR.cmd.
 #
 #   1. Sin internet: corte y reanudación de descargas (Test-Reanudacion.ps1), y consultas
-#      al servidor: páginas, límite por hora y URLs con un token (Test-Consultas.ps1).
+#      al servidor: páginas, límite por hora, URLs con un token y el orden de una lista
+#      (Test-Consultas.ps1).
 #   2. Un repositorio real bajado dos veces: de corrido, y con descarga rápida y cortes.
 #      Compara el SHA256 de cada archivo y el contenido de Git. También la consulta
 #      previa (último release y último commit).
@@ -31,6 +32,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Root = Split-Path -Parent $PSScriptRoot
 $LocalUrl = 'http://prueba.local/app.git'
+$OldUrl = 'http://prueba.local/vieja.git'
 $OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 
 # -----------------------------------------------------------------------------
@@ -46,10 +48,11 @@ function Invoke-Git {
 }
 
 function Use-LocalServer([string]$Dir) {
-    # El script pide http://prueba.local y git lo busca en la carpeta $Dir\srv.git.
+    # El script pide http://prueba.local/app.git y git lo busca en la carpeta $Dir\srv.git.
     # Va en un .gitconfig temporal: el del usuario no se toca.
     $server = (Join-Path $Dir 'srv.git').Replace('\', '/')
-    $config = "[user]`n`tname = Prueba`n`temail = prueba@prueba.local`n[init]`n`tdefaultBranch = main`n[core]`n`tautocrlf = false`n[safe]`n`tdirectory = *`n[url `"$server`"]`n`tinsteadOf = $LocalUrl`n"
+    $oldServer = (Join-Path $Dir 'vieja.git').Replace('\', '/')
+    $config = "[user]`n`tname = Prueba`n`temail = prueba@prueba.local`n[init]`n`tdefaultBranch = main`n[core]`n`tautocrlf = false`n[safe]`n`tdirectory = *`n[url `"$server`"]`n`tinsteadOf = $LocalUrl`n[url `"$oldServer`"]`n`tinsteadOf = $OldUrl`n"
     [IO.File]::WriteAllText((Join-Path $Dir '.gitconfig'), $config, (New-Object Text.UTF8Encoding($false)))
     $env:HOME = $Dir
     # Manda sobre HOME si el usuario ya la tenía definida (Git 2.32 o posterior).
@@ -93,7 +96,7 @@ function Invoke-ForcePush([string]$Dir, [string]$Text) {
 # Uso interno: manejar la ventana (proceso aparte)
 # -----------------------------------------------------------------------------
 if ($Window) {
-    $global:WT = @{ Step = 0; Running = $false; Limit = (Get-Date).AddMinutes(6); Out = (Join-Path $Work 'ventana.txt'); Server = (Join-Path $Work 'servidor'); Dest = (Join-Path $Work 'con espacio'); Copy = (Join-Path $Work 'copia') }
+    $global:WT = @{ Step = 0; Running = $false; Limit = (Get-Date).AddMinutes(6); Out = (Join-Path $Work 'ventana.txt'); Server = (Join-Path $Work 'servidor'); Dest = (Join-Path $Work 'con espacio'); Copy = (Join-Path $Work 'copia'); Order = (Join-Path $Work 'orden') }
     function global:Write-WindowResult([bool]$Ok, [string]$Text) {
         [IO.File]::AppendAllText($global:WT.Out, ("{0}|{1}`n" -f $(if ($Ok) { 'OK' } else { 'FALLA' }), $Text))
     }
@@ -126,6 +129,10 @@ if ($Window) {
                 if ($t.Step -eq 0) { Write-WindowResult ($listRepos.Items.Count -eq 1 -and $item.Checked -and $item.Tag.LastCommit -and $btnAccept.Enabled) "ventana para elegir, sin backup: $($lblInfo.Text) Último commit: $($item.Tag.LastCommit). $($item.Tag.Detail)" }
                 if ($t.Step -eq 2) { Write-WindowResult ($item.Checked -and $item.Tag.Status -eq 'CHANGED') "ventana para elegir, después del force push: $($item.Tag.Detail)" }
                 if ($t.Step -eq 3) { Write-WindowResult (-not $item.Checked -and -not $btnAccept.Enabled -and $item.Tag.Status -eq 'UP_TO_DATE') "ventana para elegir, sin cambios: $($item.Tag.Detail), sin marcar"; $btnAll.PerformClick() }
+                if ($t.Step -eq 7) {
+                    $shown = @($listRepos.Items | ForEach-Object { "$($_.Text.Split('/')[-1]) $($_.Tag.LastCommit)" }) -join ', '
+                    Write-WindowResult ($shown -match '^app.git 2\S+ \S+, vieja.git 2020' -and $listRepos.CheckedItems.Count -eq 2 -and $lblInfo.Text -like '*Se empieza por el primero.') "ventana para elegir, empezando por lo más reciente: $shown"
+                }
                 $btnAccept.PerformClick()
                 return
             }
@@ -149,6 +156,10 @@ if ($Window) {
                     4 { Write-WindowResult ($status -like 'Tu backup tiene todo lo publicado*' -and $color -eq 'ForestGreen') "botón Comparar con el servidor: $status" }
                     5 { Write-WindowResult ($status -like 'Hay diferencias*' -and $color -eq 'DarkOrange') "botón Comparar, después de otro force push: $status" }
                     6 { Write-WindowResult ($status -match '^(MISMO CONTENIDO|IGUALES)' -and $color -eq 'ForestGreen' -and $btnOpenReport.Visible) "botón Comparar carpetas, con una copia: $status" }
+                    7 {
+                        $done = @([regex]::Matches($txtLog.Text, '===== \[\d/2\] \S+/(\S+) =====') | ForEach-Object { $_.Groups[1].Value }) -join ', '
+                        Write-WindowResult ($status -eq 'Backup completado sin errores.' -and $done -eq 'app.git, vieja.git') "se bajó primero lo más reciente: $done"
+                    }
                 }
                 if ($color -eq 'Firebrick') { Write-WindowResult $false ("registro de la ventana:`n" + $txtLog.Text).Replace("`n", ' / ') }
                 $t.Step++
@@ -161,12 +172,29 @@ if ($Window) {
             }
             if ($t.Step -in @(2, 5)) { Invoke-ForcePush $t.Server "ventana $($t.Step)" }
             if ($t.Step -eq 6) { Copy-Item -LiteralPath $t.Dest -Destination $t.Copy -Recurse }
-            if ($t.Step -ge 7) {
+            if ($t.Step -eq 7) {
+                # Otro repositorio, con un commit de 2020, puesto primero en la lista.
+                $old = Join-Path $t.Server 'vieja'
+                Invoke-Git init -q $old | Out-Null
+                Invoke-Git -C $old symbolic-ref HEAD refs/heads/main | Out-Null
+                [IO.File]::WriteAllText((Join-Path $old 'archivo.txt'), 'vieja')
+                Invoke-Git -C $old add . | Out-Null
+                $env:GIT_COMMITTER_DATE = '2020-01-02T12:00:00Z'
+                try { Invoke-Git -C $old commit -q -m vieja | Out-Null } finally { $env:GIT_COMMITTER_DATE = $null }
+                Invoke-Git clone -q --bare $old "$old.git" | Out-Null
+                $txtRepo.Text = "$OldUrl`r`n$LocalUrl"
+                $txtDest.Text = $t.Order
+                $chkNewest.Checked = $true
+            }
+            if ($t.Step -ge 8) {
                 $global:WindowTimer.Stop()
                 Update-WaitStatus 'LÍMITE DE CONSULTAS: GitHub no acepta más por ahora. Espera hasta las 16:42 y sigue solo.'
                 $waiting = $lblStatus.Text
                 Update-WaitStatus 'Consultando releases, página 1.'
-                Write-WindowResult ($waiting -like 'Esperando hasta las 16:42*' -and $lblStatus.Text -eq 'Comparando carpetas...') "límite de consultas agotado, en la barra: $waiting"
+                Write-WindowResult ($waiting -like 'Esperando hasta las 16:42*' -and $lblStatus.Text -eq 'Haciendo backup...') "límite de consultas agotado, en la barra: $waiting"
+                $chkSkipMirror.Checked = $true; $off = -not $chkGitFirst.Enabled
+                $chkSkipMirror.Checked = $false
+                Write-WindowResult ($off -and $chkGitFirst.Enabled) '"Guardar Git antes" se desactiva si Git se omite'
                 $txtRepo.Text = 'https://ghp_INVENTADO@github.com/prueba/app'
                 Save-CurrentSettings
                 Add-LogLine $txtRepo.Text
