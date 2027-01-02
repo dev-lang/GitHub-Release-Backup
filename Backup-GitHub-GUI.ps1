@@ -29,6 +29,9 @@ $script:LogFilePath = $null
 # -----------------------------------------------------------------------------
 # Funciones sin interfaz (armado de comandos, lectura de salida, configuración)
 # -----------------------------------------------------------------------------
+# Usuario, contraseña o token dentro de una URL (https://TOKEN@servidor/...) o delante de ella.
+$script:UrlCredential = '(?im)(^[ \t]*|://)(?!git@)[^/\s"''<>]*@'
+
 function ConvertTo-PSLiteral {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
     return "'" + ($Value -replace "'", "''") + "'"
@@ -456,6 +459,7 @@ $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 200
 
 function Add-LogLine([string]$Text) {
+    $Text = $Text -replace '(?i)(://)(?!git@)[^/\s"''<>]*@', '$1(oculto)@'
     $txtLog.AppendText($Text + [Environment]::NewLine)
     if ($script:LogFilePath) {
         try { [IO.File]::AppendAllText($script:LogFilePath, $Text + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false))) }
@@ -466,6 +470,19 @@ function Add-LogLine([string]$Text) {
 function Set-Status([string]$Text, [System.Drawing.Color]$Color) {
     $lblStatus.Text = $Text
     $lblStatus.ForeColor = $Color
+}
+
+function Update-WaitStatus([string]$Line) {
+    # Mientras el script espera por el límite del servidor, la ventana dice hasta qué hora;
+    # con la línea siguiente ya volvió a trabajar.
+    if ($Line -match 'L.MITE DE CONSULTAS: .* hasta las (\d\d:\d\d)') {
+        $script:WaitingLimit = $true
+        Set-Status "Esperando hasta las $($Matches[1]) por el límite de consultas. Después sigue solo." ([System.Drawing.Color]::DarkOrange)
+    }
+    elseif ($script:WaitingLimit) {
+        $script:WaitingLimit = $false
+        Set-Status $script:RunStatus ([System.Drawing.SystemColors]::ControlText)
+    }
 }
 
 function Set-Running([bool]$Running) {
@@ -502,6 +519,11 @@ function Get-ValidatedInput {
     $repoInfo = $null
     $pastedCount = 0
     $pasted = @(Get-PastedRepositories)
+    if (-not $listPath -and @($pasted | Where-Object { $_ -match $script:UrlCredential }).Count -gt 0) {
+        [System.Windows.Forms.MessageBox]::Show("La URL trae un usuario o un token antes del @. Sacalo y probá de nuevo: no hace falta para repositorios públicos, y así no queda guardado en los registros.", 'GitHub Release Backup', 'OK', 'Warning') | Out-Null
+        $txtRepo.Focus() | Out-Null
+        return $null
+    }
     if (-not $listPath -and $pasted.Count -gt 1) {
         # Varias URLs pegadas: se validan todas antes de empezar.
         $invalid = @($pasted | Where-Object { -not (Resolve-RepositoryInput -Text $_ -Provider (Get-SelectedProvider)) })
@@ -677,7 +699,7 @@ function Show-PreviewDialog {
 function Save-CurrentSettings {
     param([string]$Destination = $txtDest.Text.Trim())
     Save-GuiSettings ([PSCustomObject]@{
-        Repository        = $txtRepo.Text.Trim()
+        Repository        = ($txtRepo.Text.Trim() -replace $script:UrlCredential, '$1')
         Destination       = $Destination
         SkipGitMirror     = $chkSkipMirror.Checked
         Provider          = (Get-SelectedProvider)
@@ -722,6 +744,8 @@ function Start-ScriptProcess {
     }
 
     $script:CurrentMode = $Mode
+    $script:RunStatus = $StatusText
+    $script:WaitingLimit = $false
     Set-Running $true
     Set-Status $StatusText ([System.Drawing.SystemColors]::ControlText)
     $timer.Start()
@@ -987,6 +1011,7 @@ $timer.Add_Tick({
             if (-not $line.IsError -and $line.Text -match '\[INFO\] Destino: (.+)$') { $script:LastBackupFolder = $Matches[1].Trim() }
             if (-not $line.IsError -and $line.Text -match '\[INFO\] Carpeta de esta copia: (.+)$') { $script:LastRunRoot = $Matches[1].Trim() }
             if (-not $line.IsError -and $line.Text -match 'HISTORIA REESCRITA') { $script:HistoryRewritten = $true }
+            if (-not $line.IsError) { Update-WaitStatus $line.Text }
             if (-not $line.IsError -and $line.Text -match '\] Resultado: (.+)$') { $script:CompareResult = $Matches[1].Trim() }
             if (-not $line.IsError -and $script:CurrentMode -eq 'Folders' -and $line.Text -match '\] INFORME: (.+)$') { $script:CompareReport = $Matches[1].Trim() }
             if ($line.IsError) { Add-LogLine ('[stderr] ' + $line.Text) } else { Add-LogLine $line.Text }

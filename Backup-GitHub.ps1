@@ -41,13 +41,20 @@ $script:StartedAt = Get-Date
 $script:Failures = New-Object System.Collections.Generic.List[object]
 $script:Results = New-Object System.Collections.Generic.List[object]
 
+function Hide-UrlCredential([string]$Text, [switch]$IsUrl) {
+    # Tapa el usuario, la contraseña o el token que vengan dentro de una URL (https://TOKEN@servidor/...).
+    # Con -IsUrl el texto es una URL entera: también si le falta el https://.
+    if ($IsUrl -and $Text -notmatch '://') { return ($Text -replace '^\s*(?!git@)[^/\s]*@', '(oculto)@') }
+    return ($Text -replace '(?i)(://)(?!git@)[^/\s"''<>]*@', '$1(oculto)@')
+}
+
 function Write-Log {
     param(
         [Parameter(Mandatory=$true)][string]$Message,
         [ValidateSet('INFO','WARN','ERROR','SUCCESS','DEBUG')][string]$Level = 'INFO'
     )
 
-    $line = "{0} [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    $line = "{0} [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, (Hide-UrlCredential $Message)
     if ($script:LogFile) {
         # Un antivirus o un visor puede tener el log tomado un instante: no poder
         # escribir una línea no debe cortar el backup.
@@ -198,9 +205,10 @@ function Invoke-WithRetry {
         }
         catch {
             $status = Get-HttpStatusCode -Exception $_.Exception
-            $isRateLimit = $false
+            $isRateLimit = $status -eq 429
             if ($status -eq 403) {
-                $isRateLimit = ($_.Exception.Message -match 'rate limit')
+                # El texto del servidor llega en ErrorDetails. GitHub avisa así su límite temporal, a veces sin encabezados.
+                $isRateLimit = ("$($_.Exception.Message) $($_.ErrorDetails.Message)" -match 'rate limit')
                 if ((Get-ResponseHeader -Exception $_.Exception -Name 'X-RateLimit-Remaining') -eq '0' -or (Get-ResponseHeader -Exception $_.Exception -Name 'Retry-After')) { $isRateLimit = $true }
             }
             $nonRetryable = ($status -in @(400, 401, 404, 422)) -or ($status -eq 403 -and -not $isRateLimit)
@@ -209,6 +217,8 @@ function Invoke-WithRetry {
             }
 
             $wait = Get-RetryAfterSeconds -Exception $_.Exception
+            # Si no dice cuánto, GitHub pide esperar por lo menos un minuto.
+            if (-not $wait -and $status -eq 403) { $wait = 60 }
             if ($wait -gt $script:MaxServerWait) {
                 throw ("El servidor pide esperar {0} minutos, más que el máximo ({1}). Repetí el backup más tarde: sigue donde quedó. {2}" -f [Math]::Ceiling($wait / 60), [Math]::Ceiling($script:MaxServerWait / 60), $_.Exception.Message)
             }
@@ -218,7 +228,11 @@ function Invoke-WithRetry {
                 $wait += (Get-Random -Minimum 0 -Maximum 3)
             }
 
-            Write-Log -Level WARN -Message ("{0}: intento {1}/{2} falló{3}. Reintentando en {4}s. {5}" -f $Operation, $attempt, $script:RetryCount, $(if ($status) { " (HTTP $status)" } else { '' }), $wait, $_.Exception.Message)
+            if ($isRateLimit -and $wait -ge 60) {
+                # La ventana lee esta línea para mostrar hasta qué hora espera.
+                Write-Log -Level WARN -Message ("LÍMITE DE CONSULTAS: {0} no acepta más por ahora. Espera hasta las {1} y sigue solo. ({2}, intento {3}/{4})" -f $(if ($script:Source.ProviderName) { $script:Source.ProviderName } else { 'el servidor' }), (Get-Date).AddSeconds($wait + 59).ToString('HH\:mm'), $Operation, $attempt, $script:RetryCount)
+            }
+            else { Write-Log -Level WARN -Message ("{0}: intento {1}/{2} falló{3}. Reintentando en {4}s. {5}" -f $Operation, $attempt, $script:RetryCount, $(if ($status) { " (HTTP $status)" } else { '' }), $wait, $_.Exception.Message) }
             Start-Sleep -Seconds ([int]$wait)
         }
     }
@@ -1038,8 +1052,9 @@ function Get-ReleaseFolderMap {
 }
 
 function ConvertTo-RepositoryUrl([string]$Text) {
-    # "dueño/repo" es un atajo para GitHub.
-    $value = $Text.Trim()
+    # "dueño/repo" es un atajo para GitHub. Una URL con usuario o token se rechaza más
+    # adelante: se tapa ya acá para que no quede escrita en el registro ni en el reporte.
+    $value = Hide-UrlCredential $Text.Trim() -IsUrl
     if ($value -match '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$') { return "https://github.com/$value" }
     return $value
 }
@@ -1065,8 +1080,8 @@ function Read-RepositoryList {
             $url = if ($row.PSObject.Properties['Repository']) { $row.Repository } elseif ($row.PSObject.Properties['Url']) { $row.Url } else { $null }
             if (-not $url -or ([string]$url).Trim().StartsWith('#')) { continue }
             $providerValue = if ($row.PSObject.Properties['Provider'] -and $row.Provider) { ([string]$row.Provider).Trim() } else { $null }
-            if ($providerValue -and $providerValue -notin @('Auto', 'GitHub', 'Gitea', 'GitLab', 'Git')) { throw "Plataforma no válida en la lista para ${url}: $providerValue" }
-            $serverValue = if ($row.PSObject.Properties['ServerUrl'] -and $row.ServerUrl) { ([string]$row.ServerUrl).Trim() } else { $null }
+            if ($providerValue -and $providerValue -notin @('Auto', 'GitHub', 'Gitea', 'GitLab', 'Git')) { throw "Plataforma no válida en la lista para $(ConvertTo-RepositoryUrl $url): $providerValue" }
+            $serverValue = if ($row.PSObject.Properties['ServerUrl'] -and $row.ServerUrl) { Hide-UrlCredential ([string]$row.ServerUrl).Trim() -IsUrl } else { $null }
             $entries += [PSCustomObject]@{ Repository = (ConvertTo-RepositoryUrl $url); Provider = $providerValue; ServerUrl = $serverValue }
         }
     }
@@ -1264,9 +1279,10 @@ function Format-PreviewDate($Value) {
     return [DateTimeOffset]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal).LocalDateTime.ToString('yyyy-MM-dd HH:mm')
 }
 
+$script:MissingRepository = 'el repositorio no existe o es privado'
 function Get-PreviewProblem([string]$Message) {
     # GitHub responde lo mismo si el repositorio no existe que si es privado.
-    if ($Message -match '\b404\b|could not read Username|Authentication failed|repository .* not found') { return 'el repositorio no existe o es privado' }
+    if ($Message -match '\b404\b|could not read Username|Authentication failed|repository .* not found') { return $script:MissingRepository }
     # PowerShell 5.1 y 7 agregan este nombre por cada línea vacía que escribe git.
     return (($Message -replace 'System\.Management\.Automation\.RemoteException', '') -replace '\s+', ' ').Trim()
 }
@@ -1360,7 +1376,12 @@ function Get-RepositoryPreview {
         else { $row.LastCommit = Format-PreviewDate (Get-LatestCommitDate -Source $source) }
         $answered = $true
     }
-    catch { $problems += Get-PreviewProblem $_.Exception.Message }
+    catch {
+        $problem = Get-PreviewProblem $_.Exception.Message
+        # La API ya contestó por este repositorio: existe y es público.
+        if ($answered -and $problem -eq $script:MissingRepository) { $problem = 'Git no pudo leerlo: el servidor pidió iniciar sesión o falló la conexión' }
+        $problems += $problem
+    }
 
     $incomplete = $false
     if ($saved) {
@@ -1414,6 +1435,10 @@ if (-not (Test-Path -LiteralPath $ProvidersScript -PathType Leaf)) {
     throw "No se encontró BackupProviders.ps1 junto al script: $ProvidersScript"
 }
 . $ProvidersScript
+
+# Un usuario o un token en la URL no se acepta, y tampoco puede aparecer en los mensajes.
+$Repository = Hide-UrlCredential $Repository -IsUrl
+$ServerUrl = Hide-UrlCredential $ServerUrl -IsUrl
 
 if (@($Preview, $VerifyOnly, $Compare | Where-Object { $_ }).Count -gt 1) { throw 'Usá uno solo de estos modos: -Preview, -VerifyOnly o -Compare.' }
 # Verificar y comparar no crean ni cambian nada en la carpeta del backup.
@@ -1533,7 +1558,7 @@ if ($RepositoryList) {
         }
         catch {
             $code = 1
-            $message = $_.Exception.Message
+            $message = Hide-UrlCredential $_.Exception.Message
             Write-Log -Level ERROR -Message ("{0}: {1}" -f $entry.Repository, $message)
         }
         $status = switch ($code) { 0 { 'OK' } 2 { if ($Compare) { 'DIFFERENT' } else { 'VERIFY_FAILED' } } default { 'FAILED' } }
@@ -1735,7 +1760,7 @@ foreach ($previousReportPath in @((Join-Path $MetadataDir 'backup-report.json'),
         Write-Log -Level WARN -Message "No se pudo leer $previousReportPath para confirmar de qué repositorio es la carpeta."
     }
     if ($previousReport -and $previousReport.Repository) {
-        $previousServer = if ($previousReport.Server) { ([string]$previousReport.Server).Replace($script:FormatMark, '') } else { 'https://github.com' }
+        $previousServer = if ($previousReport.Server) { ([string]$previousReport.Server).Replace($script:FormatMark, '') -replace '://[^/]*@', '://' } else { 'https://github.com' }
         $sameRepo = ([string]$previousReport.Repository -eq $script:Source.FullPath) -and ($previousServer.TrimEnd('/') -eq $script:Source.Server.TrimEnd('/'))
         if (-not $sameRepo) {
             Write-Log -Level ERROR -Message ("La carpeta {0} ya tiene el backup de {1} ({2}). Usá otra carpeta de destino para {3} ({4})." -f $BaseDir, $previousReport.Repository, $previousServer, $script:Source.FullPath, $script:Source.Server)

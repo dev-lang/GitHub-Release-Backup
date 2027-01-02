@@ -75,7 +75,7 @@ function Split-RepositoryUrl {
         throw "URL de repositorio no válida: $Url"
     }
     if ($Matches[2] -match '@') {
-        throw 'La URL del repositorio no debe incluir usuario ni contraseña.'
+        throw 'La URL del repositorio no debe incluir usuario, contraseña ni token.'
     }
     $server = '{0}://{1}' -f $Matches[1].ToLowerInvariant(), $Matches[2].ToLowerInvariant()
     $path = [string]$Matches[3]
@@ -144,6 +144,7 @@ function Resolve-BackupSource {
 
     if ($ServerUrl) {
         if ($ServerUrl -notmatch '^https?://[^/?#]+(/[^?#]*)?$') { throw "-ServerUrl no válido: $ServerUrl" }
+        if ($ServerUrl -match '^https?://[^/]*@') { throw '-ServerUrl no debe incluir usuario, contraseña ni token.' }
         $ServerUrl = $ServerUrl.TrimEnd('/')
     }
 
@@ -285,6 +286,9 @@ function Resolve-BackupSource {
 
 function Get-PagedResults {
     # Pide páginas hasta recibir una vacía. $UrlForPage arma la URL de cada página.
+    # GitHub avisa en el encabezado Link si hay otra: así no se gasta una consulta del
+    # límite por hora en pedir la vacía. Una página incompleta no significa que sea la
+    # última; una de 100 sin ese aviso, por las dudas, se sigue.
     param([Parameter(Mandatory = $true)]$Source, [Parameter(Mandatory = $true)][scriptblock]$UrlForPage)
 
     $all = @()
@@ -292,14 +296,27 @@ function Get-PagedResults {
     do {
         $url = & $UrlForPage $page
         Write-Log -Message "Consultando releases, página $page."
-        $response = Invoke-WithRetry -Operation "API releases página $page" -Action {
-            Invoke-RestMethod -Uri $url -Headers $Source.Headers @script:WebLimits
+        if ($Source.Provider -eq 'GitHub') {
+            $answer = Invoke-WithRetry -Operation "API releases página $page" -Action {
+                # Invoke-RestMethod no muestra los encabezados en Windows PowerShell 5.1.
+                $web = Invoke-WebRequest -Uri $url -Headers $Source.Headers -UseBasicParsing @script:WebLimits
+                $json = [Text.Encoding]::UTF8.GetString($web.RawContentStream.ToArray())
+                [PSCustomObject]@{ Items = @($json | ConvertFrom-Json | ForEach-Object { $_ }); Link = (@($web.Headers['Link']) -join ',') }
+            }
+            $items = @($answer.Items | Where-Object { $null -ne $_ })
+            $more = $answer.Link -match 'rel="next"' -or $items.Count -ge 100
         }
-        $items = @($response | Where-Object { $null -ne $_ })
+        else {
+            $response = Invoke-WithRetry -Operation "API releases página $page" -Action {
+                Invoke-RestMethod -Uri $url -Headers $Source.Headers @script:WebLimits
+            }
+            $items = @($response | Where-Object { $null -ne $_ })
+            $more = $items.Count -gt 0
+        }
         $all += $items
         $page++
         if ($page -gt 1000) { throw 'Demasiadas páginas de releases (más de 1000).' }
-    } while ($items.Count -gt 0)
+    } while ($more)
     return , $all
 }
 

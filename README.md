@@ -54,7 +54,9 @@ Platform-specific code lives in `BackupProviders.ps1`; downloads, verification, 
 - Git for Windows 2.29 or later (optional; required for the Git mirror and the Git bundle).
 - `BackupProviders.ps1` and `New-GitBundle.ps1` in the same folder as `Backup-GitHub.ps1`. `Compare-Folders.ps1` works on its own.
 
-Public repositories can be backed up without an account or token. Each platform's API rate limits still apply.
+Public repositories can be backed up without an account or token. Each platform's API rate limits still apply: GitHub allows 60 requests per hour without an account. A backup uses one request per 100 releases, and choosing what to download uses one more per repository. Release files, source archives and Git do not count.
+
+A URL with a user name, password or token in it (`https://TOKEN@host/owner/repo`) is rejected, and that part is never written to logs, reports or saved settings.
 
 ## Graphical interface
 
@@ -230,7 +232,7 @@ Backup-GitHub.cmd -RepositoryList "D:\Lists\repos.txt" -Snapshot
 .\Backup-GitHub.ps1 -Repository "https://github.com/octocat/Hello-World" -RetryCount 7 -RetryDelaySeconds 5
 ```
 
-The retry delay grows exponentially and honors the platform's `Retry-After` / rate-limit reset headers when available.
+The retry delay grows exponentially and honors the platform's `Retry-After` / rate-limit reset headers when available. If the hourly limit runs out, the log and the window say until what time the backup waits, and then it continues on its own.
 
 ### Verify an existing backup
 
@@ -341,7 +343,7 @@ The backup folder is named after the repository (the project, for GitLab). Two r
 - Progress is saved file by file in `metadata/checkpoint.jsonl` while a backup runs, and removed when the manifest is written. After an interruption, files that were already validated are not downloaded again, even if the platform does not publish their hash. To resume an interrupted `-Snapshot`, pass its folder as `-Destination` without `-Snapshot`.
 - Only one backup at a time can use a folder; a second one stops with an error. Free disk space is checked before each download and before the bundle is created. A connection that stays silent for 5 minutes is cut and retried.
 - Every log ends with a `FIN.` line: exit code, reason, last item and duration. If the process was killed, the next run adds that line to the old log.
-- `PROBAR.cmd` runs every test with a double click and writes `RESULTADO.txt`: interrupted downloads (without internet), a real repository downloaded in one go and in pieces with every SHA256 compared, a force push on a local repository, folder comparisons, and the graphical interface driving itself. It only uses a temporary folder.
+- `PROBAR.cmd` runs every test with a double click and writes `RESULTADO.txt`: interrupted downloads and API requests (without internet), a real repository downloaded in one go and in pieces with every SHA256 compared, a force push on a local repository, folder comparisons, and the graphical interface driving itself. It only uses a temporary folder.
 - Recovery is file-level, not byte-range resume: an interrupted `.partial` download is restarted on the next run.
 - `-VerifyOnly` verifies the local backup against its saved manifest. It does not prove that a source archive still matches a remote tag that may have moved.
 - The Git bundle is created from the mirror with `git bundle create --all`, then checked with `git bundle verify`, restored into a temporary repository and compared reference by reference. Only then does it replace the previous bundle; if any step fails, the previous bundle is kept and the failure is recorded in the report.

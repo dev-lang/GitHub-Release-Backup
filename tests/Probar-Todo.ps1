@@ -12,7 +12,8 @@
 
 # Prueba completa de GitHub Release Backup, para correr con doble clic en PROBAR.cmd.
 #
-#   1. Corte y reanudación de descargas, sin internet (Test-Reanudacion.ps1).
+#   1. Sin internet: corte y reanudación de descargas (Test-Reanudacion.ps1), y consultas
+#      al servidor: páginas, límite por hora y URLs con un token (Test-Consultas.ps1).
 #   2. Un repositorio real bajado dos veces: de corrido, y con descarga rápida y cortes.
 #      Compara el SHA256 de cada archivo y el contenido de Git. También la consulta
 #      previa (último release y último commit).
@@ -162,6 +163,15 @@ if ($Window) {
             if ($t.Step -eq 6) { Copy-Item -LiteralPath $t.Dest -Destination $t.Copy -Recurse }
             if ($t.Step -ge 7) {
                 $global:WindowTimer.Stop()
+                Update-WaitStatus 'LÍMITE DE CONSULTAS: GitHub no acepta más por ahora. Espera hasta las 16:42 y sigue solo.'
+                $waiting = $lblStatus.Text
+                Update-WaitStatus 'Consultando releases, página 1.'
+                Write-WindowResult ($waiting -like 'Esperando hasta las 16:42*' -and $lblStatus.Text -eq 'Comparando carpetas...') "límite de consultas agotado, en la barra: $waiting"
+                $txtRepo.Text = 'https://ghp_INVENTADO@github.com/prueba/app'
+                Save-CurrentSettings
+                Add-LogLine $txtRepo.Text
+                $saved = [IO.File]::ReadAllText($SettingsPath)
+                Write-WindowResult (-not $saved.Contains('INVENTADO') -and $saved.Contains('github.com/prueba/app') -and -not $txtLog.Text.Contains('INVENTADO')) 'un token dentro de la URL no queda en la configuración ni en el registro'
                 Write-WindowResult ($txtLog.Text -match '(?m)^=== Fin \(código de salida \d\) \d{4}-\d\d-\d\d \d\d:\d\d:\d\d ===') 'el registro de la ventana cierra con fecha y hora'
                 Write-WindowResult $true 'FIN'
                 $form.Close()
@@ -371,7 +381,8 @@ function Get-BundleContent([string]$Destination, [string]$Name) {
 # 2. Repositorio real
 # -----------------------------------------------------------------------------
 function Test-GitHubBudget {
-    # Sin cuenta, GitHub permite 60 consultas por hora. Cada release gasta 2 por backup.
+    # Sin cuenta, GitHub permite 60 consultas por hora. Gastan las listas de releases, no
+    # los archivos ni el código fuente: 8 listas completas y 2 consultas previas, más un margen.
     if ($Repository -notmatch '^https://github\.com/([^/]+/[^/]+?)(\.git)?/?$') { return $true }
     $name = $Matches[1]
     try {
@@ -379,12 +390,23 @@ function Test-GitHubBudget {
         $limit = (Invoke-RestMethod -Uri 'https://api.github.com/rate_limit' -TimeoutSec 60).resources.core
     }
     catch { Write-Skipped "no se pudo consultar GitHub: $($_.Exception.Message)"; return $false }
-    $needed = 4 * $releases.Count + 28
+    $needed = 9 * [int][Math]::Max(1, [Math]::Ceiling($releases.Count / 100)) + 3
+    $script:Budget = [PSCustomObject]@{ Needed = $needed; Remaining = [int]$limit.remaining; Reset = [string]$limit.reset }
     Write-Line "  $name tiene $($releases.Count) releases. Hacen falta unas $needed consultas a GitHub y te quedan $($limit.remaining)."
     if ($limit.remaining -ge $needed) { return $true }
     $reset = ([datetime]'1970-01-01').AddSeconds([double]$limit.reset).ToLocalTime().ToString('HH:mm')
     Write-Skipped "GitHub limita las consultas por hora y no alcanzan. Volvé a abrir PROBAR.cmd después de las $reset."
     return $false
+}
+
+function Test-GitHubUse {
+    # Cuántas consultas gastó la prueba de verdad. Si la hora se renovó en el medio, no se puede saber.
+    if (-not $script:Budget) { return }
+    try { $limit = (Invoke-RestMethod -Uri 'https://api.github.com/rate_limit' -TimeoutSec 60).resources.core } catch { return }
+    if ([string]$limit.reset -ne $script:Budget.Reset) { return }
+    $used = $script:Budget.Remaining - [int]$limit.remaining
+    if ($used -le $script:Budget.Needed) { Assert-That $true "la prueba gastó $used consultas a GitHub, de las $($script:Budget.Needed) calculadas" }
+    else { Write-Note "se gastaron $used consultas a GitHub y se calculaban $($script:Budget.Needed). Puede ser otro programa usando GitHub sin cuenta, o reintentos." }
 }
 
 function Get-Preview([string[]]$Urls, [string]$Destination, [hashtable]$Options) {
@@ -522,6 +544,7 @@ function Test-RealRepository {
     Assert-Compare ($common + @('-Destination', $one)) $one 2 @("DAÑADO: $(Join-Path 'releases' $assets[0])", "FALTA: $(Join-Path 'releases' $assets[-1])", 'faltan: 1; dañados: 1') 'Comparar, con un archivo dañado y otro borrado a propósito'
     Assert-Folders $one $two 2 @('CAMBIARON RELEASES. 1 de ', 'Cambió la copia de A', '1 solo en B') 'Comparar carpetas, con ese daño en una'
     if ($script:LastReport) { Write-Line "  Ese informe quedó para que lo mires: logs\$($script:LastReport)" }
+    Test-GitHubUse
 }
 
 # -----------------------------------------------------------------------------
@@ -618,12 +641,14 @@ foreach ($name in 'Backup-GitHub.ps1', 'Backup-GitHub-GUI.ps1', 'BackupProviders
 Write-Line 'Tarda unos minutos. No hace falta tocar nada.'
 
 try {
-    Invoke-Part '1 de 4. Corte y reanudación, sin internet' {
-        $output = @(& (Join-Path $PSScriptRoot 'Test-Reanudacion.ps1') -ScriptPath (Join-Path $Root 'Backup-GitHub.ps1') 6>&1 | ForEach-Object { [string]$_ })
-        foreach ($line in $output) {
-            if ($line -match '^\s*(OK|FALLA)\s+(.+)$') { Assert-That ($Matches[1] -eq 'OK') $Matches[2] }
+    Invoke-Part '1 de 4. Corte, reanudación y consultas, sin internet' {
+        foreach ($name in 'Test-Reanudacion.ps1', 'Test-Consultas.ps1') {
+            $output = @(& (Join-Path $PSScriptRoot $name) 6>&1 | ForEach-Object { [string]$_ })
+            foreach ($line in $output) {
+                if ($line -match '^\s*(OK|FALLA)\s+(.+)$') { Assert-That ($Matches[1] -eq 'OK') $Matches[2] }
+            }
+            Assert-That (@($output | Where-Object { $_ -match 'RESULTADO: TODO BIEN' }).Count -eq 1) "$name llegó al final"
         }
-        Assert-That (@($output | Where-Object { $_ -match 'RESULTADO: TODO BIEN' }).Count -eq 1) 'la prueba llegó al final'
     }
     if (-not $hasGit) {
         Write-Title '2, 3 y 4 de 4'
